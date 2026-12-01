@@ -10,6 +10,7 @@
 #include <time.h>
 #include <switch.h>
 #include "bis.h"
+#include "bisfs.h"
 #include "nbe_fmt.h"
 #include "net.h"
 
@@ -43,6 +44,7 @@ static PadState g_pad;
 static FsFileSystem* g_sd;
 static BisTable g_table;
 static BisDumpResult g_dump; // several KiB: keep it off the stack
+static BisFsResult g_fscopy;
 static int g_sel;
 static int g_top;
 static bool g_split = true;
@@ -119,6 +121,24 @@ static int list_height(void) {
 
 static int menu_rows(void) { return 1 + g_table.count; }
 
+// What an ALL backup would write: raw partitions by their size, filesystem partitions by the
+// bytes of their files.
+static int backup_count(void) { return g_table.openable_count + g_table.fs_count; }
+static s64 backup_total(void) { return g_table.openable_total + g_table.fs_total; }
+
+static int fs_files_total(void) {
+    int files = 0;
+    for (int i = 0; i < g_table.count; i++)
+        if (g_table.parts[i].kind == BisKind_Fs && R_SUCCEEDED(g_table.parts[i].fs_rc))
+            files += g_table.parts[i].fs_files;
+    return files;
+}
+
+// Whether the row can be dumped at all: a filesystem row by its mount, a raw row by its handle.
+static bool row_dumpable(const BisPartition* p) {
+    return p->kind == BisKind_Fs ? R_SUCCEEDED(p->fs_rc) : p->openable;
+}
+
 static void keep_selection_visible(void) {
     const int rows = menu_rows();
     const int max_h = list_height();
@@ -162,27 +182,41 @@ static void draw_menu(void) {
     // Row 2 says what [A] would do with the current selection.
     const char* hint_color = WHITE;
     if (g_sel == 0) {
-        nbe_fmt_size(sz, sizeof sz, g_table.openable_total);
-        snprintf(line, sizeof line, "[A] dump ALL: %d openable partition(s), %s%s",
-                 g_table.openable_count, sz, g_split ? ", over 4 GiB split" : ", never split");
+        nbe_fmt_size(sz, sizeof sz, backup_total());
+        snprintf(line, sizeof line, "[A] dump ALL: %d partition(s), %s%s", backup_count(), sz,
+                 g_split ? ", over 4 GiB split" : ", never split");
     } else {
         const BisPartition* p = &g_table.parts[g_sel - 1];
-        BisPlan plan;
-        char file[64];
-        bis_plan(&plan, OUT_DIR, p->name, p->size, g_split);
-        nbe_fmt_size(sz, sizeof sz, p->size);
-        if (p->openable) {
-            file_name_of(file, sizeof file, plan.base);
-            if (plan.multi)
-                snprintf(line, sizeof line, "[A] dump %s: %s -> %s.00 .. .%02d (%d files)",
-                         p->name, sz, file, plan.parts - 1, plan.parts);
-            else
-                snprintf(line, sizeof line, "[A] dump %s: %s -> %s (1 file)", p->name, sz, file);
+        if (p->kind == BisKind_Fs) {
+            if (R_SUCCEEDED(p->fs_rc)) {
+                nbe_fmt_size(sz, sizeof sz, p->fs_bytes);
+                snprintf(line, sizeof line, "[A] copy files of %s: %d file(s), %s -> %s-fs/",
+                         p->name, p->fs_files, sz, p->name);
+            } else {
+                char rs[64];
+                nbe_fmt_result(rs, sizeof rs, p->fs_rc);
+                snprintf(line, sizeof line, "[A] copy files of %s: cannot mount (%s)", p->name, rs);
+                hint_color = RED;
+            }
         } else {
-            char rs[64];
-            nbe_fmt_result(rs, sizeof rs, p->open_rc);
-            snprintf(line, sizeof line, "[A] dump %s: cannot open (%s)", p->name, rs);
-            hint_color = RED;
+            BisPlan plan;
+            char file[64];
+            bis_plan(&plan, OUT_DIR, p->name, p->size, g_split);
+            nbe_fmt_size(sz, sizeof sz, p->size);
+            if (p->openable) {
+                file_name_of(file, sizeof file, plan.base);
+                if (plan.multi)
+                    snprintf(line, sizeof line, "[A] dump %s: %s -> %s.00 .. .%02d (%d files)",
+                             p->name, sz, file, plan.parts - 1, plan.parts);
+                else
+                    snprintf(line, sizeof line, "[A] dump %s: %s -> %s (1 file)", p->name, sz,
+                             file);
+            } else {
+                char rs[64];
+                nbe_fmt_result(rs, sizeof rs, p->open_rc);
+                snprintf(line, sizeof line, "[A] dump %s: cannot open (%s)", p->name, rs);
+                hint_color = RED;
+            }
         }
     }
     put(2, hint_color, line);
@@ -194,11 +228,23 @@ static void draw_menu(void) {
         bool failing = false;
         const bool selected = row == g_sel;
         if (row == 0) {
-            nbe_fmt_size(sz, sizeof sz, g_table.openable_total);
-            snprintf(line, sizeof line, "  ALL    every openable partition  %10s", sz);
+            nbe_fmt_size(sz, sizeof sz, backup_total());
+            snprintf(line, sizeof line, "  ALL    every partition  %10s", sz);
         } else {
             const BisPartition* p = &g_table.parts[row - 1];
-            if (p->openable) {
+            if (p->kind == BisKind_Fs && R_SUCCEEDED(p->fs_rc)) {
+                char nm[40];
+                nbe_fmt_size(sz, sizeof sz, p->fs_bytes);
+                snprintf(nm, sizeof nm, "%s [FS]", p->name);
+                snprintf(line, sizeof line, "%3u] %-31.31s %10s  %s", p->id, nm, sz,
+                         p->alias ? p->alias : "");
+            } else if (p->kind == BisKind_Fs) {
+                char nm[40], rs[64];
+                nbe_fmt_result(rs, sizeof rs, p->fs_rc);
+                snprintf(nm, sizeof nm, "%s [FS]", p->name);
+                snprintf(line, sizeof line, "%3u] %-31.31s %10s  %s", p->id, nm, "-", rs);
+                failing = true;
+            } else if (p->openable) {
                 nbe_fmt_size(sz, sizeof sz, p->size);
                 snprintf(line, sizeof line, "%3u] %-31.31s %10s  %s", p->id, p->name, sz,
                          p->alias ? p->alias : "");
@@ -316,6 +362,48 @@ static void draw_progress(const BisProgress* pg) {
     consoleUpdate(NULL);
 }
 
+// The progress screen of a filesystem copy: which file, and how much of the tree is done.
+static void draw_fs_progress(const BisFsProgress* pg) {
+    char line[NBE_LINE_MAX], a[24], b[24], rel[NBE_LINE_MAX];
+    consoleClear();
+    snprintf(line, sizeof line, "%s v%s", NBE_APP_NAME, NBE_APP_VERSION);
+    put(0, CYAN, line);
+    snprintf(line, sizeof line, "copying %s (id %u) -> %s-fs/", pg->part->name, pg->part->id,
+             pg->part->name);
+    put(3, WHITE, line);
+
+    snprintf(rel, sizeof rel, "%s: %s", pg->phase,
+             pg->rel[0] ? pg->rel : "the filesystem root");
+    put(4, WHITE, rel);
+
+    nbe_fmt_size(a, sizeof a, pg->done);
+    if (pg->total > 0) {
+        nbe_fmt_size(b, sizeof b, pg->total);
+        const u64 pct_x10 = (u64)pg->done * 1000 / (u64)pg->total;
+        snprintf(line, sizeof line, "file %d of %d   %s / %s   %llu.%llu%%", pg->files,
+                 pg->file_total, a, b, (unsigned long long)(pct_x10 / 10),
+                 (unsigned long long)(pct_x10 % 10));
+        put(6, WHITE, line);
+
+        int width = g_cw - 4;
+        if (width > NBE_LINE_MAX - 3) width = NBE_LINE_MAX - 3;
+        int fill = (int)(pct_x10 * (u64)width / 1000);
+        if (fill > width) fill = width;
+        int pos = 0;
+        line[pos++] = '[';
+        for (int i = 0; i < width; i++) line[pos++] = i < fill ? '#' : '-';
+        line[pos++] = ']';
+        line[pos] = '\0';
+        put(7, GREEN, line);
+    } else {
+        snprintf(line, sizeof line, "%d file(s) so far, %s", pg->files, a);
+        put(6, WHITE, line);
+    }
+
+    put(9, CYAN, "[B] cancel this copy");
+    consoleUpdate(NULL);
+}
+
 // B or + while the app is busy: asks whether to stop. 0: go on. 1: stop. -1: stop and exit.
 static int ask_stop(const char* const* lines, const char* stop_label) {
     const int a = ui_confirm(lines, 2, stop_label, "continue");
@@ -362,6 +450,41 @@ static void cb_message(void* user, const char* text) {
 }
 
 static const BisCallbacks g_cbs = { NULL, cb_progress, cb_message };
+
+// The same for a filesystem copy: B asks, and the screen redraws at most 10 times a second.
+static bool cb_fs_progress(void* user, const BisFsProgress* pg) {
+    (void)user;
+    if (!appletMainLoop()) return false; // system wants us gone: unwind, removing the folder
+
+    padUpdate(&g_pad);
+    const u64 k = padGetButtonsDown(&g_pad);
+    if (k & (HidNpadButton_B | HidNpadButton_Plus)) {
+        static const char* const lines[] = {
+            "Cancel this copy?",
+            "The folder written so far is deleted.",
+        };
+        if (ask_stop(lines, "cancel") != 0) return false;
+    }
+
+    const u64 now = bis_now_ns();
+    if (now - g_last_draw >= 100000000ULL) {
+        g_last_draw = now;
+        draw_fs_progress(pg);
+    }
+    return true;
+}
+
+static void cb_fs_message(void* user, const char* text) {
+    (void)user;
+    char line[NBE_LINE_MAX];
+    consoleClear();
+    snprintf(line, sizeof line, "%s v%s", NBE_APP_NAME, NBE_APP_VERSION);
+    put(0, CYAN, line);
+    put(5, WHITE, text);
+    consoleUpdate(NULL);
+}
+
+static const BisFsCallbacks g_fs_cbs = { NULL, cb_fs_progress, cb_fs_message };
 
 static void refresh_free(void) {
     char root[FS_MAX_PATH] = "/";
@@ -411,18 +534,28 @@ static bool failed_before_replacing(const BisDumpResult* r) {
            strcmp(r->stage, "replace") == 0;
 }
 
+// The same for a filesystem copy: a failure in these stages has not deleted anything yet.
+static bool fs_failed_before_replacing(const BisFsResult* r) {
+    return strcmp(r->stage, "plan") == 0 || strcmp(r->stage, "mount") == 0 ||
+           strcmp(r->stage, "walk") == 0 || strcmp(r->stage, "replace") == 0;
+}
+
 // Bytes taken by the files an earlier dump left for this partition (0 when there are none),
 // or -1 when they exist but cannot be measured.
 static s64 existing_bytes(const BisPartition* p) {
+    if (p->kind == BisKind_Fs) {
+        if (!bisfs_outputs_exist(g_sd, OUT_DIR, p->name)) return 0;
+        return bisfs_outputs_size(g_sd, OUT_DIR, p->name);
+    }
     if (!bis_outputs_exist(g_sd, OUT_DIR, p->name)) return 0;
     return bis_outputs_size(g_sd, OUT_DIR, p->name);
 }
 
-// The same over every openable partition.
+// The same over every partition an ALL backup would write.
 static s64 existing_bytes_all(void) {
     s64 total = 0;
     for (int i = 0; i < g_table.count; i++) {
-        if (!g_table.parts[i].openable) continue;
+        if (!row_dumpable(&g_table.parts[i])) continue;
         const s64 b = existing_bytes(&g_table.parts[i]);
         if (b < 0) return -1;
         total += b;
@@ -456,6 +589,82 @@ static void run_dump(const BisPartition* p) {
     bis_dump(p, g_sd, OUT_DIR, g_split, &g_cbs, &g_dump);
     log_result(p, &g_dump);
     refresh_free();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filesystem copies
+// ---------------------------------------------------------------------------------------------
+
+static void log_fs_result(const BisPartition* p, const BisFsResult* r) {
+    char sz[24], hms[16], rs[64];
+    if (r->status == BisFs_Ok) {
+        nbe_fmt_size(sz, sizeof sz, r->size);
+        nbe_fmt_hms(hms, sizeof hms, r->elapsed_ns / 1000000000ULL);
+        ui_log("%s-fs: ok, %d file(s), %s -> %s-fs/ in %s", p->name, r->files, sz, p->name, hms);
+        if (r->skipped)
+            ui_log("  %d entr%s skipped: the copy is INCOMPLETE",
+                   r->skipped_paths + r->skipped_oversize,
+                   r->skipped_paths + r->skipped_oversize == 1 ? "y" : "ies");
+        if (r->used_bounce)
+            ui_log("  note: FS could not map the chunk buffer; slow bounce path used");
+        return;
+    }
+    if (r->status == BisFs_Cancelled) {
+        ui_log("%s-fs: %s", p->name, r->message);
+        return;
+    }
+    nbe_fmt_result(rs, sizeof rs, r->rc);
+    // The result code comes first, so it is never the part cut off a long line.
+    ui_log("%s-fs: FAILED at %s [%s]", p->name, r->stage, rs);
+    ui_log("  %s", r->message);
+    if (r->rel[0]) ui_log("  at %s", r->rel);
+    if (R_MODULE(r->rc) == 2 && R_DESCRIPTION(r->rc) >= 6400 && R_DESCRIPTION(r->rc) <= 6449)
+        ui_log("  PermissionDenied: this process may not mount that partition");
+}
+
+static void run_copy_fs(const BisPartition* p) {
+    g_last_draw = 0; // show the first progress line at once
+    bisfs_copy(p, g_sd, OUT_DIR, &g_fs_cbs, &g_fscopy);
+    log_fs_result(p, &g_fscopy);
+    refresh_free();
+}
+
+// Ask before copying the files of a filesystem partition. Returns false when the user backs
+// out; sets g_quit if the dialog asked for the app to exit.
+static bool ask_copy_fs(const BisPartition* p) {
+    const char* lines[7];
+    char text[7][NBE_LINE_MAX], sz[24];
+    int n = 0;
+
+    refresh_free();
+    nbe_fmt_size(sz, sizeof sz, p->fs_bytes);
+    snprintf(text[n], sizeof text[n], "Copy the files of %s (id %u, %d file(s), %s)?", p->name,
+             p->id, p->fs_files, sz);
+    lines[n] = text[n];
+    n++;
+    snprintf(text[n], sizeof text[n], "writes %s-fs/ and three small side files beside it",
+             p->name);
+    lines[n] = text[n];
+    n++;
+
+    const s64 existing = existing_bytes(p);
+    const bool fits = describe_space(p->fs_bytes, existing, text[n], sizeof text[n]);
+    lines[n] = text[n];
+    n++;
+    if (!fits) {
+        lines[n] = "NOT ENOUGH FREE SPACE on the SD card.";
+        n++;
+    }
+    if (existing != 0) {
+        lines[n] = "An earlier copy of this partition is deleted FIRST. If this copy";
+        n++;
+        lines[n] = "then fails or is cancelled, that earlier one is gone.";
+        n++;
+    }
+
+    const int a = ui_confirm(lines, n, fits ? "start" : NULL, "back");
+    if (a < 0) g_quit = true;
+    return a == 1;
 }
 
 // Ask before dumping one partition. Returns false when the user backs out; sets g_quit if the
@@ -503,27 +712,33 @@ static bool ask_dump_one(const BisPartition* p) {
 }
 
 static void action_dump_all(void) {
-    if (g_table.openable_count == 0) {
+    if (backup_count() == 0) {
         ui_log("nothing to dump: no partition could be opened");
         return;
     }
 
-    const char* lines[8];
-    char text[8][NBE_LINE_MAX], sz[24];
+    const char* lines[9];
+    char text[9][NBE_LINE_MAX], sz[24];
     int n = 0;
     refresh_free();
 
-    nbe_fmt_size(sz, sizeof sz, g_table.openable_total);
-    snprintf(text[n], sizeof text[n], "Dump ALL %d openable partition(s), %s in total?",
-             g_table.openable_count, sz);
+    nbe_fmt_size(sz, sizeof sz, backup_total());
+    snprintf(text[n], sizeof text[n], "Dump ALL %d partition(s), %s in total?", backup_count(), sz);
     lines[n] = text[n];
     n++;
     lines[n] = g_split ? "dumps over 4 GiB are split into 4 GiB files."
                        : "files are never split: only correct on an exFAT card.";
     n++;
+    if (g_table.fs_count > 0) {
+        snprintf(text[n], sizeof text[n],
+                 "%d partition(s) are copied as a file tree (%d file(s) in all).",
+                 g_table.fs_count, fs_files_total());
+        lines[n] = text[n];
+        n++;
+    }
 
     const s64 existing = existing_bytes_all();
-    const bool fits = describe_space(g_table.openable_total, existing, text[n], sizeof text[n]);
+    const bool fits = describe_space(backup_total(), existing, text[n], sizeof text[n]);
     lines[n] = text[n];
     n++;
     if (!fits) {
@@ -545,8 +760,28 @@ static void action_dump_all(void) {
     bool stopped = false;
     for (int i = 0; i < g_table.count; i++) {
         const BisPartition* p = &g_table.parts[i];
-        if (!p->openable) continue;
         g_last_draw = 0;
+        if (p->kind == BisKind_Fs) {
+            if (R_FAILED(p->fs_rc)) continue;
+            const BisFsStatus s = bisfs_copy(p, g_sd, OUT_DIR, &g_fs_cbs, &g_fscopy);
+            log_fs_result(p, &g_fscopy);
+            if (s == BisFs_Cancelled) {
+                stopped = true;
+                break;
+            }
+            if (s == BisFs_Ok) {
+                ok++;
+                continue;
+            }
+            failed++;
+            if (!fs_failed_before_replacing(&g_fscopy)) {
+                ui_log("ALL: stopping at %s; the partitions after it were not touched", p->name);
+                stopped = true;
+                break;
+            }
+            continue;
+        }
+        if (!p->openable) continue;
         const BisDumpStatus s = bis_dump(p, g_sd, OUT_DIR, g_split, &g_cbs, &g_dump);
         log_result(p, &g_dump);
         if (s == BisDump_Cancelled) {
@@ -577,6 +812,16 @@ static void action_dump_selected(void) {
         return;
     }
     const BisPartition* p = &g_table.parts[g_sel - 1];
+    if (p->kind == BisKind_Fs) {
+        if (R_FAILED(p->fs_rc)) {
+            char rs[64];
+            nbe_fmt_result(rs, sizeof rs, p->fs_rc);
+            ui_log("%s (id %u) cannot be mounted: %s", p->name, p->id, rs);
+            return;
+        }
+        if (ask_copy_fs(p)) run_copy_fs(p);
+        return;
+    }
     if (!p->openable) {
         char rs[64];
         nbe_fmt_result(rs, sizeof rs, p->open_rc);
@@ -696,6 +941,10 @@ static void action_dump_partial(void) {
 
     if (!p) {
         ui_log("ALL cannot be dumped partially: select a partition");
+        return;
+    }
+    if (p->kind == BisKind_Fs) {
+        ui_log("%s is copied as a filesystem; a partial byte range does not apply", p->name);
         return;
     }
     if (!p->openable) {
@@ -908,6 +1157,21 @@ static void action_rescan(void) {
     nbe_fmt_size(sz, sizeof sz, g_table.openable_total);
     ui_log("scan: %d partition(s) listed, %d openable (%s in total)", g_table.count,
            g_table.openable_count, sz);
+    // Filesystem partitions are one line each: whether the mount worked is the answer the
+    // console run exists to get.
+    for (int i = 0; i < g_table.count; i++) {
+        const BisPartition* p = &g_table.parts[i];
+        if (p->kind != BisKind_Fs) continue;
+        if (R_FAILED(p->fs_rc)) {
+            char rs[64];
+            nbe_fmt_result(rs, sizeof rs, p->fs_rc);
+            ui_log("  %s (id %u): the filesystem is not usable [%s]", p->name, p->id, rs);
+        } else {
+            nbe_fmt_size(sz, sizeof sz, p->fs_bytes);
+            ui_log("  %s (id %u): mounted, %d file(s) in %d director%s, %s", p->name, p->id,
+                   p->fs_files, p->fs_dirs, p->fs_dirs == 1 ? "y" : "ies", sz);
+        }
+    }
     if (g_table.truncated) ui_log("  list truncated at %d entries", BIS_MAX_PARTITIONS);
     if (g_sel >= menu_rows()) g_sel = menu_rows() - 1;
 }

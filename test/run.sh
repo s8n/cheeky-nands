@@ -16,12 +16,18 @@ rm -rf build-host/tmp
 # shellcheck disable=SC2086
 $CC -std=c11 -Wall -Wextra -Werror -g -O1 $SAN $NBE_HOST_CFLAGS \
     "-DNBE_TEST_TMPDIR=\"$PWD/build-host/tmp\"" \
-    source/bis.c source/nbe_fmt.c source/net.c test/shim/shim.c test/test_bis.c \
+    source/bis.c source/bisfs.c source/nbe_fmt.c source/net.c test/shim/shim.c test/test_bis.c \
     -o build-host/test_bis
+# shellcheck disable=SC2086
+$CC -std=c11 -Wall -Wextra -Werror -g -O1 $SAN $NBE_HOST_CFLAGS \
+    "-DNBE_TEST_TMPDIR=\"$PWD/build-host/tmp\"" \
+    source/bis.c source/bisfs.c source/nbe_fmt.c test/shim/shim.c test/test_bisfs.c \
+    -o build-host/test_bisfs
 echo "sanitizers: ${SAN:-none}"
 
 rc=0
 ./build-host/test_bis || rc=$?
+./build-host/test_bisfs || rc=$?
 if [ "${NBE_KEEP_TMP:-0}" = 1 ]; then
     [ -d build-host/tmp ] && echo "kept: build-host/tmp"
 else

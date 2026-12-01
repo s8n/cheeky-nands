@@ -190,12 +190,6 @@ void ui_sd_card(int available, const char* root) {
     g_sd_fs.root = g_sd_root;
 }
 
-Result fsFsCreateDirectory(FsFileSystem* fs, const char* path) {
-    char p[2048];
-    snprintf(p, sizeof p, "%s%s", fs->root, path);
-    return mkdir(p, 0755) == 0 || errno == EEXIST ? 0 : 0x202;
-}
-
 // ---- the script ------------------------------------------------------------------------------
 
 void ui_reset_script(void) {

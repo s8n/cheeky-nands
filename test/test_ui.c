@@ -93,6 +93,24 @@ static const char* storage(u32 id, const char* name, s64 size, u64 seed) {
     return keep(p);
 }
 
+// A small tree on the "console" for OpenBisFileSystem to mount, and a file in it.
+static void fs_model(char* out, size_t cap, const char* name) {
+    snprintf(out, cap, "%s/%s", g_img, name);
+    mkdir(out, 0755);
+}
+
+static void fs_model_file(const char* root, const char* rel, s64 size, u64 seed) {
+    char p[1600], dir[1600];
+    snprintf(p, sizeof p, "%s%s", root, rel);
+    snprintf(dir, sizeof dir, "%s", p);
+    char* slash = strrchr(dir, '/');
+    if (slash) {
+        *slash = '\0';
+        mkdir(dir, 0755);
+    }
+    shim_make_image(p, size, seed, NULL, 0);
+}
+
 // The part files of a dump called `stem` (a dump of `len` bytes), joined in order.
 static const char* concat_dump(const char* stem, s64 len) {
     static char cat[700];
@@ -229,11 +247,11 @@ static void s_list_and_dump(void) {
     nbe_app_main(0, NULL);
 
     CHECK(ui_frame_count() > 5, "%d frames were shown", ui_frame_count());
-    CHECK(seen("cheeky-nands v0.1"), "no title");
+    CHECK(seen("cheeky-nands v0.2"), "no title");
     CHECK(never("[host-test, fw"), "the title still names the console and its firmware");
     CHECK(seen("\nscan: 21 partition(s) listed, 3 openable"), "no scan line");
-    CHECK(seen("\n>  ALL    every openable partition"), "ALL is not selected at start");
-    CHECK(ui_frame_with("\n\n>  ALL    every openable partition", 0) >= 0,
+    CHECK(seen("\n>  ALL    every partition"), "ALL is not selected at start");
+    CHECK(ui_frame_with("\n\n>  ALL    every partition", 0) >= 0,
           "no blank row between the hint and ALL");
     CHECK(seen(" 0] BootPartition1Root") && seen("  BOOT0"), "no row for id 0");
     CHECK(seen(" 30] User") && seen("  USER"), "no row for id 30");
@@ -369,7 +387,7 @@ static void s_all_stops_after_a_loss(void) {
     ui_press(HidNpadButton_Plus);
     nbe_app_main(0, NULL);
 
-    CHECK(seen(sized("\nDump ALL 2 openable partition(s), %s in total?", 2 * (C + 100))), "no dialog");
+    CHECK(seen(sized("\nDump ALL 2 partition(s), %s in total?", 2 * (C + 100))), "no dialog");
     CHECK(seen("\nBootPartition1Root: FAILED at write [0x33334444]"), "no failure line with the code");
     CHECK(seen("\n  write to BootPartition1Root.bin at 0x0 failed"), "no failure message");
     CHECK(seen("\nALL: stopping at BootPartition1Root; the partitions after it were not touched"),
@@ -406,6 +424,75 @@ static void s_all_goes_on_past_a_refused_open(void) {
     CHECK(seen("\nALL: 1 dumped, 1 failed\n"), "no summary");
     CHECK(shim_files_equal(SD(OUT_DIR "/User.bin"), img30), "dump differs from the image");
     CHECK(count_outputs("CalibrationBinary") == 0, "files for the refused partition");
+    CHECK(ui_script_left() == 0, "%d script steps were not consumed", ui_script_left());
+}
+
+// A filesystem partition is dumped as its file tree, from its own row: the hint, the dialog,
+// the progress screen, the files, and the line the scan logs about the mount.
+static void s_fs_copy(void) {
+    char root[1500];
+    world(1);
+    storage(0, "h0.bin", 100, 10);
+    fs_model(root, sizeof root, "fs28");
+    fs_model_file(root, "/a.bin", 5000, 11);
+    fs_model_file(root, "/sub/b.bin", 7, 12);
+    shim_fs_set(28, root);
+
+    open_dialog(28);
+    ui_press(HidNpadButton_A); // start
+    ui_idle(12);               // the counting, copying and verifying polls
+    ui_press(HidNpadButton_Plus);
+    nbe_app_main(0, NULL);
+
+    CHECK(seen(" 28] CalibrationFile [FS]"), "the row does not say it is a filesystem");
+    CHECK(seen(sized("[A] copy files of CalibrationFile: 2 file(s), %s", 5007)),
+          "no hint for the filesystem row");
+    CHECK(seen(sized("Copy the files of CalibrationFile (id 28, 2 file(s), %s)?", 5007)),
+          "no dialog");
+    CHECK(seen("writes CalibrationFile-fs/ and three small side files beside it"),
+          "the dialog does not say what it writes");
+    CHECK(seen("copying CalibrationFile (id 28) -> CalibrationFile-fs/"), "no progress screen");
+    CHECK(seen("\nCalibrationFile-fs: ok, 2 file(s), "), "no ok line");
+    CHECK(seen("\n  CalibrationFile (id 28): mounted, 2 file(s) in 1 directory, "),
+          "the scan does not log the mount");
+    CHECK(fsize(SD(OUT_DIR "/CalibrationFile-fs/a.bin")) == 5000, "a.bin is missing");
+    CHECK(fsize(SD(OUT_DIR "/CalibrationFile-fs/sub/b.bin")) == 7, "sub/b.bin is missing");
+    CHECK(fsize(SD(OUT_DIR "/CalibrationFile-fs.sha256")) > 0 &&
+              fsize(SD(OUT_DIR "/CalibrationFile-fs.info")) > 0 &&
+              fsize(SD(OUT_DIR "/CalibrationFile-fs.tree.txt")) > 0,
+          "side files missing");
+    CHECK(log_has("CalibrationFile-fs: ok, "), "the log file has no ok line");
+    CHECK(count_outputs("CalibrationFile") == 4, "%d outputs", count_outputs("CalibrationFile"));
+    CHECK(ui_script_left() == 0, "%d script steps were not consumed", ui_script_left());
+}
+
+// ALL counts the filesystem's bytes and copies it along with the raw partitions.
+static void s_fs_in_all(void) {
+    char root[1500];
+    world(1);
+    const char* img0 = storage(0, "i0.bin", 100, 13);
+    fs_model(root, sizeof root, "all28");
+    fs_model_file(root, "/x.bin", 20, 14);
+    shim_fs_set(28, root);
+
+    ui_idle(1);
+    ui_press(HidNpadButton_A); // ALL is selected at start
+    ui_idle(BLIND);
+    ui_press(HidNpadButton_A); // start
+    ui_idle(12);               // the raw dump, then the copy
+    ui_press(HidNpadButton_Plus);
+    nbe_app_main(0, NULL);
+
+    CHECK(seen(sized("\nDump ALL 2 partition(s), %s in total?", 120)),
+          "the ALL dialog does not count the filesystem's bytes");
+    CHECK(seen("\n1 partition(s) are copied as a file tree (1 file(s) in all)."),
+          "the ALL dialog does not say a tree is copied");
+    CHECK(seen("\nBootPartition1Root: ok, "), "the raw dump did not run");
+    CHECK(seen("\nCalibrationFile-fs: ok, 1 file(s), "), "the filesystem copy did not run");
+    CHECK(seen("\nALL: 2 dumped, 0 failed\n"), "no summary");
+    CHECK(shim_files_equal(SD(OUT_DIR "/BootPartition1Root.bin"), img0),
+          "the raw dump differs from the image");
+    CHECK(fsize(SD(OUT_DIR "/CalibrationFile-fs/x.bin")) == 20, "the copied file is missing");
     CHECK(ui_script_left() == 0, "%d script steps were not consumed", ui_script_left());
 }
 
@@ -476,7 +563,8 @@ static void s_scroll(void) {
     nbe_app_main(0, NULL);
 
     const int rows = t.count + 1;
-    CHECK(seen("\nscan: 64 partition(s) listed, 64 openable"), "no scan line");
+    // Id 28 is a filesystem row: listed, but not counted as raw-openable.
+    CHECK(seen("\nscan: 64 partition(s) listed, 63 openable"), "no scan line");
     CHECK(seen("\n  list truncated at 64 entries"), "no truncation line");
 
     // Down from ALL: list row DOWNS is selected, and the list has scrolled to keep it in view.
@@ -847,6 +935,8 @@ static const struct { const char* name; void (*fn)(void); } g_scenarios[] = {
     { "replace-frees-space", s_replace_frees_space },
     { "all-stops-after-a-loss", s_all_stops_after_a_loss },
     { "all-goes-on-past-refused-open", s_all_goes_on_past_a_refused_open },
+    { "fs-copy", s_fs_copy },
+    { "fs-in-all", s_fs_in_all },
     { "cancel", s_cancel },
     { "plus-in-cancel-dialog", s_plus_in_cancel_dialog_exits },
     { "no-sd-card", s_no_sd_card },

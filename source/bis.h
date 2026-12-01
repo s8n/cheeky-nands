@@ -7,7 +7,7 @@
 #include "nbe_platform.h"
 
 #define NBE_APP_NAME    "cheeky-nands"
-#define NBE_APP_VERSION "0.1"
+#define NBE_APP_VERSION "0.2"
 
 #define BIS_KIB (1024ULL)
 #define BIS_MIB (1024ULL * BIS_KIB)
@@ -39,6 +39,13 @@
 #define NBE_RC_NET_REQUEST   MAKERESULT(NBE_MODULE, 11) // a request that does not parse
 #define NBE_RC_NET_RANGE     MAKERESULT(NBE_MODULE, 12) // a range outside the partition
 
+// How a partition is dumped. The one that FS only offers as a filesystem (OpenBisFileSystem) is
+// copied file by file; everything else is dumped as raw bytes through OpenBisStorage.
+typedef enum {
+    BisKind_Raw = 0,
+    BisKind_Fs,
+} BisKind;
+
 typedef struct {
     u32 id;
     char name[32];       // libnx's FsBisPartitionId name, or "Unknown_NN"
@@ -47,17 +54,27 @@ typedef struct {
     bool openable;       // OpenBisStorage succeeded and GetSize returned a non-negative size
     Result open_rc;      // last OpenBisStorage/GetSize result (0 when openable)
     s64 size;            // bytes, valid when openable
+    BisKind kind;        // raw bytes, or a file tree
+    // For BisKind_Fs rows: the mount-and-walk the scan did (fs_rc 0 means usable).
+    Result fs_rc;        // OpenBisFileSystem or the walk failed with this
+    bool fs_mounted;     // the filesystem mounted; the walk may still have failed
+    int fs_files;        // files found by the walk
+    int fs_dirs;         // directories found by the walk
+    s64 fs_bytes;        // bytes of those files
 } BisPartition;
 
 typedef struct {
     BisPartition parts[BIS_MAX_PARTITIONS];
     int count;           // entries in parts[] (openable ones plus known-but-failing ones)
     int openable_count;
-    s64 openable_total;  // sum of openable sizes
+    s64 openable_total;  // sum of openable sizes (BisKind_Raw rows only)
+    int fs_count;        // BisKind_Fs rows that mounted and walked
+    s64 fs_total;        // bytes of their files
     bool truncated;      // more entries found than parts[] holds
 } BisTable;
 
-// Probe BisPartitionId 0..BIS_SCAN_MAX_ID. Read-only: OpenBisStorage, GetSize, Close.
+// Probe BisPartitionId 0..BIS_SCAN_MAX_ID. Read-only: OpenBisStorage, GetSize, Close, and for a
+// BisKind_Fs row (see bisfs.h) OpenBisFileSystem plus a walk of the tree, closed again.
 // Calls bis_scan_as() with the platform of this build.
 void bis_scan(BisTable* t);
 

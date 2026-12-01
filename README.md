@@ -19,7 +19,7 @@ Beware: UserDataRoot is 256GB, and over wifi it'll take 2-6 hours to dump it, an
 
 [See this Switchbrew article for background](https://switchbrew.org/wiki/Switch_2:_Flash_Filesystem).
 
-Before anyone tries to make a big deal about PRODINFO again: It's all just [calibration data](https://switchbrew.org/wiki/Calibration) with not even any partly-certificates within (on switch 2, they're reportedly on PRODINFOF). This is not the first time someone dumps it, and won't be the last.
+Before anyone tries to make a big deal about PRODINFO again: It's all just [calibration data](https://switchbrew.org/wiki/Calibration) with not even any partly-interesting-certificates within (on switch 2, they're on PRODINFOF). This is not the first time someone dumps it, and won't be the last. And about PRODINFOF, much of the same holds, the certs are there but they're not really interesting for much, and trying anything sneaky is a good way to catch a console ban. Don't waste it.
 
 #### Remark on space and compression
 
@@ -35,6 +35,31 @@ This tool doesn't come with any built-in compression, compress it yourself after
 - **Over the network**: turn on the network reader, then pull partition bytes
   with `net_pull.py` from a PC. You probably want to check it against
   the console afterwards too.
+
+#### 28 (CalibrationFile / PRODINFOF) is copied as files, not bytes
+
+On a Switch 2, `OpenBisStorage` refuses partition 28 (and 30, 31, 33, 36, 39)
+with `0xE02 TargetLocked`, so there are no bytes to dump. `OpenBisFileSystem`
+mounts 28 (confirmed on a Switch 2 under kaiHEN), so the app treats it as a
+filesystem: picking it copies every file in it, and `ALL` counts it in.
+
+```
+sdmc:/cheeky-nands/
+    CalibrationFile-fs/          the tree as the filesystem shows it
+    CalibrationFile-fs.sha256    sha256sum -c format, from sdmc:/cheeky-nands
+    CalibrationFile-fs.info      id, counts, bytes, status
+    CalibrationFile-fs.tree.txt  every entry, with sizes
+```
+
+Each written file is read back and hashed against the source, and a copy that
+fails or is cancelled is deleted again. A file at or above 4 GiB - 32 KiB is
+skipped and the copy is marked incomplete in the `.info` (nothing in PRODINFOF
+is that large; splitting is not implemented).
+
+If the mount is refused with `0x320002 PermissionDenied`, that is the loader's
+FS permission set (`CanMountBisCalibrationFile`), not something the app can work
+around. The app shows that in the list and in the log, and 28 then has no dump at
+all — there is no raw fallback.
 
 ### Pulling over the network
 
@@ -68,6 +93,7 @@ This will generate and compare hashes of chunks on both console and PC, and if a
 
 - SciresM, who pointed out this was possible and detailed how in reswitched a few weeks back, [jump link](https://discord.com/channels/269333940928512010/1356976144418865384/1567965047693512736)
 - Switchbrew, which remains a very useful reference for all this.
+- AlexTech01 who suggested a method to dump PRODINFOF, and HunterMario who confirmed it.
 
 ## llm remark
 

@@ -24,7 +24,7 @@ UI_CFLAGS="-std=c11 -Wall -Wextra -Werror -g -O1 $SAN $NBE_HOST_CFLAGS -Itest/sw
 $CC $UI_CFLAGS -Dmain=nbe_app_main -c source/main.c -o build-host/main_ui.o
 # shellcheck disable=SC2086
 # test/net_stub.c stands in for source/net.c: no sockets, the requests come from the script.
-$CC $UI_CFLAGS source/bis.c source/nbe_fmt.c test/shim/shim.c test/ui_shim.c test/net_stub.c \
+$CC $UI_CFLAGS source/bis.c source/bisfs.c source/nbe_fmt.c test/shim/shim.c test/ui_shim.c test/net_stub.c \
     test/test_ui.c build-host/main_ui.o -o build-host/test_ui
 
 if [ "$#" -eq 0 ]; then

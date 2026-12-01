@@ -1,6 +1,8 @@
 // POSIX implementation of the host shim. See shim.h.
 #define _POSIX_C_SOURCE 200809L
 #include "shim.h"
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -14,6 +16,7 @@
 #define RC_BEYOND_END      0x307202 // ResultFileExtensionWithoutOpenModeAllowAppend
 #define RC_NO_WRITE        0x307602 // observed in the FS binary: write on a read-only file
 #define RC_INVALID_ARG     0x2EE202 // ResultInvalidArgument (OpenBisStorage: unknown id)
+#define RC_INVALID_PATH    0x2EEA02 // ResultInvalidPathFormat (OpenBisFileSystem path)
 #define RC_UNSUPPORTED     0x313A02 // UnsupportedCommitTarget
 #define RC_BUFFER          0xD401   // buffer memory not mappable for FS IPC
 #define RC_IO              MAKERESULT(2, 5000)
@@ -28,6 +31,7 @@ static s64 g_fail_read_off, g_fail_write_off;
 static Result g_fail_read_rc, g_fail_write_rc, g_commit_rc;
 static int g_fail_read_nth, g_fail_write_nth; // <= 0: not armed
 static s64 g_size_skew;
+static s64 g_fs_size_skew;
 static Result g_getsize_rc;
 static s64 g_getsize_reported;
 static bool g_getsize_forced;
@@ -39,6 +43,18 @@ static int g_open_count[MAX_IDS]; // OpenBisStorage calls per id
 static int g_deny_nth[MAX_IDS];    // <= 0: never
 static Result g_deny_nth_rc[MAX_IDS];
 static u32 g_reads[MAX_IDS];       // fsStorageRead calls per id
+
+// Mountable filesystems (OpenBisFileSystem): one directory tree per id.
+static char g_fs_roots[MAX_IDS][1024];
+static Result g_fs_deny[MAX_IDS];
+static int g_fs_open_count[MAX_IDS];
+static s64 g_fs_fail_read_off;
+static Result g_fs_fail_read_rc;
+static int g_fs_fail_read_nth; // <= 0: not armed
+static s64 g_fs_corrupt_off = -1;
+static const char* g_fs_corrupt_suffix;
+static const char* g_fs_fail_create_suffix;
+static Result g_fs_fail_create_rc;
 
 static void full(char* out, size_t cap, const char* root, const char* path) {
     snprintf(out, cap, "%s%s", root, path);
@@ -62,12 +78,19 @@ void shim_init(const char* sd_root) {
     g_fail_read_nth = g_fail_write_nth = 0;
     g_commit_rc = 0;
     g_size_skew = 0;
+    g_fs_size_skew = 0;
     g_getsize_forced = false;
     g_unusable_over = SIZE_MAX;
     g_open_calls = 0;
     g_fail_delete_suffix = NULL;
     memset(g_open_count, 0, sizeof g_open_count);
     memset(g_reads, 0, sizeof g_reads);
+    memset(g_fs_roots, 0, sizeof g_fs_roots);
+    memset(g_fs_deny, 0, sizeof g_fs_deny);
+    memset(g_fs_open_count, 0, sizeof g_fs_open_count);
+    g_fs_fail_read_nth = 0;
+    g_fs_corrupt_off = -1;
+    g_fs_fail_create_suffix = NULL;
 }
 void shim_storage_set(u32 id, const char* image_path) {
     if (id >= MAX_IDS) return;
@@ -84,6 +107,7 @@ void shim_fail_read_at(s64 offset, Result rc, int nth) { g_fail_read_off = offse
 void shim_fail_write_at(s64 offset, Result rc, int nth) { g_fail_write_off = offset; g_fail_write_rc = rc; g_fail_write_nth = nth; }
 void shim_fail_commit(Result rc) { g_commit_rc = rc; }
 void shim_size_skew(s64 delta) { g_size_skew = delta; } // applies to files (fsFileGetSize) only
+void shim_fs_size_skew(s64 delta) { g_fs_size_skew = delta; }
 void shim_unusable_over(size_t bytes) { g_unusable_over = bytes; }
 int  shim_open_bis_calls(void) { return g_open_calls; }
 void shim_storage_deny_nth(u32 id, Result rc, int nth) {
@@ -95,6 +119,27 @@ u32 shim_reads_of(u32 id) { return id < MAX_IDS ? g_reads[id] : 0; }
 void shim_fail_delete(const char* path_ends_with, Result rc) {
     g_fail_delete_suffix = path_ends_with;
     g_fail_delete_rc = rc;
+}
+void shim_fs_set(u32 id, const char* root) {
+    if (id >= MAX_IDS) return;
+    snprintf(g_fs_roots[id], sizeof g_fs_roots[id], "%s", root);
+}
+void shim_fs_deny(u32 id, Result rc) {
+    if (id < MAX_IDS) g_fs_deny[id] = rc;
+}
+int shim_fs_open_calls(u32 id) { return id < MAX_IDS ? g_fs_open_count[id] : 0; }
+void shim_fs_fail_read_at(s64 off, Result rc, int nth) {
+    g_fs_fail_read_off = off;
+    g_fs_fail_read_rc = rc;
+    g_fs_fail_read_nth = nth;
+}
+void shim_fs_corrupt_write_at(const char* path_ends_with, s64 off) {
+    g_fs_corrupt_suffix = path_ends_with;
+    g_fs_corrupt_off = off;
+}
+void shim_fs_fail_create(const char* path_ends_with, Result rc) {
+    g_fs_fail_create_suffix = path_ends_with;
+    g_fs_fail_create_rc = rc;
 }
 
 // ---- BIS storages ---------------------------------------------------------------------------
@@ -138,12 +183,79 @@ void fsStorageClose(FsStorage* s) {
     memset(s, 0, sizeof *s);
 }
 
+// ---- mountable filesystems (OpenBisFileSystem) ----------------------------------------------
+
+Result fsOpenBisFileSystem(FsFileSystem* out, FsBisPartitionId id, const char* name) {
+    memset(out, 0, sizeof *out);
+    // The console validates this FspPath: a relative name came back 0x2EEA02 (2026-12-01). An
+    // empty one is taken, as atmosphere's client sends.
+    if (name && name[0] != '\0' && name[0] != '/') return RC_INVALID_PATH;
+    if (id < 0 || id >= MAX_IDS) return RC_INVALID_ARG;
+    g_fs_open_count[id]++;
+    if (g_fs_deny[id]) return g_fs_deny[id];
+    if (!g_fs_roots[id][0]) return RC_INVALID_ARG; // not a FAT partition, as FS says
+    out->root = g_fs_roots[id];
+    return 0;
+}
+
+void fsFsClose(FsFileSystem* fs) { memset(fs, 0, sizeof *fs); }
+
+Result fsFsOpenDirectory(FsFileSystem* fs, const char* path, u32 mode, FsDir* out) {
+    (void)mode;
+    memset(out, 0, sizeof *out);
+    if (!path || !path[0]) return RC_INVALID_ARG;
+    full(out->path, sizeof out->path, fs->root, path);
+    DIR* d = opendir(out->path);
+    if (!d) return RC_PATH_NOT_FOUND;
+    out->dp = d;
+    return 0;
+}
+
+// As the sysmodule does, the listing includes "." and "..": the copy has to skip them.
+Result fsDirRead(FsDir* d, s64* total_entries, size_t max_entries, FsDirectoryEntry* buf) {
+    *total_entries = 0;
+    if (!d->dp) return RC_INVALID_ARG;
+    DIR* dp = d->dp;
+    size_t n = 0;
+    while (n < max_entries) {
+        const struct dirent* e = readdir(dp);
+        if (!e) break;
+        char p[2048];
+        snprintf(p, sizeof p, "%s/%s", d->path, e->d_name);
+        struct stat st;
+        memset(&buf[n], 0, sizeof buf[n]);
+        snprintf(buf[n].name, sizeof buf[n].name, "%s", e->d_name);
+        if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+            buf[n].type = FsDirEntryType_Dir;
+            buf[n].file_size = 0;
+        } else if (stat(p, &st) == 0) {
+            buf[n].type = FsDirEntryType_File;
+            buf[n].file_size = (s64)st.st_size;
+        } else {
+            continue; // vanished between readdir and stat
+        }
+        n++;
+    }
+    *total_entries = (s64)n;
+    return 0;
+}
+
+void fsDirClose(FsDir* d) {
+    if (d->dp) closedir(d->dp);
+    memset(d, 0, sizeof *d);
+}
+
 // ---- SD card filesystem ----------------------------------------------------------------------
 
 Result fsFsCreateFile(FsFileSystem* fs, const char* path, s64 size, u32 option) {
     (void)option;
     char p[2048];
     full(p, sizeof p, fs->root, path);
+    if (g_fs_fail_create_suffix) {
+        const size_t n = strlen(g_fs_fail_create_suffix);
+        if (strlen(path) >= n && strcmp(path + strlen(path) - n, g_fs_fail_create_suffix) == 0)
+            return g_fs_fail_create_rc;
+    }
     if (file_size(p) >= 0) return RC_ALREADY_EXISTS;
     if (size < 0) return RC_INVALID_ARG;
     if (g_free >= 0 && size > g_free) return RC_NO_SPACE;
@@ -165,6 +277,7 @@ Result fsFsOpenFile(FsFileSystem* fs, const char* path, u32 mode, FsFile* out) {
     if (!out->fp) return RC_PATH_NOT_FOUND;
     out->size = file_size(p);
     out->mode = mode;
+    out->root = fs->root;
     snprintf(out->path, sizeof out->path, "%s", path);
     return 0;
 }
@@ -189,6 +302,20 @@ Result fsFileWrite(FsFile* f, s64 off, const void* buf, u64 size, u32 option) {
     }
     if (fseeko(f->fp, (off_t)off, SEEK_SET) != 0) return RC_INVALID_OFFSET;
     if (fwrite(buf, 1, size, f->fp) != size) return RC_IO;
+    // A write that did not take, as a bit that came back wrong: the copy's verify must catch it.
+    if (g_fs_corrupt_suffix != NULL && g_fs_corrupt_off >= off &&
+        g_fs_corrupt_off < off + (s64)size) {
+        const size_t n = strlen(g_fs_corrupt_suffix);
+        if (strlen(f->path) < n || strcmp(f->path + strlen(f->path) - n, g_fs_corrupt_suffix) != 0)
+            return 0;
+        const off_t at = (off_t)g_fs_corrupt_off;
+        g_fs_corrupt_off = -1;
+        g_fs_corrupt_suffix = NULL;
+        if (fseeko(f->fp, at, SEEK_SET) == 0) {
+            const int c = fgetc(f->fp);
+            if (c != EOF && fseeko(f->fp, at, SEEK_SET) == 0) fputc(c ^ 0xFF, f->fp);
+        }
+    }
     return 0;
 }
 
@@ -198,6 +325,8 @@ Result fsFileRead(FsFile* f, s64 off, void* buf, u64 size, u32 option, u64* byte
     if (unusable(buf, size)) return RC_BUFFER;
     if (!(f->mode & FsOpenMode_Read)) return MAKERESULT(2, 6200);
     if (off < 0 || off > f->size) return RC_INVALID_OFFSET;
+    if (g_fs_fail_read_nth > 0 && off == g_fs_fail_read_off && --g_fs_fail_read_nth == 0)
+        return g_fs_fail_read_rc;
     if (fseeko(f->fp, (off_t)off, SEEK_SET) != 0) return RC_INVALID_OFFSET;
     const size_t n = fread(buf, 1, size, f->fp);
     if (bytes_read) *bytes_read = n;
@@ -205,7 +334,12 @@ Result fsFileRead(FsFile* f, s64 off, void* buf, u64 size, u32 option, u64* byte
 }
 
 Result fsFileFlush(FsFile* f) { return fflush(f->fp) == 0 ? 0 : RC_IO; }
-Result fsFileGetSize(FsFile* f, s64* out) { *out = f->size + g_size_skew; return 0; }
+Result fsFileGetSize(FsFile* f, s64* out) {
+    s64 skew = g_size_skew;
+    if (f->root && g_fs.root && strcmp(f->root, g_fs.root) == 0) skew += g_fs_size_skew;
+    *out = f->size + skew;
+    return 0;
+}
 void   fsFileClose(FsFile* f) { if (f->fp) fclose(f->fp); memset(f, 0, sizeof *f); }
 
 Result fsFsDeleteFile(FsFileSystem* fs, const char* path) {
@@ -231,6 +365,43 @@ Result fsFsGetEntryType(FsFileSystem* fs, const char* path, FsDirEntryType* out)
     if (stat(p, &st) != 0) return RC_PATH_NOT_FOUND;
     *out = S_ISDIR(st.st_mode) ? FsDirEntryType_Dir : FsDirEntryType_File;
     return 0;
+}
+
+Result fsFsCreateDirectory(FsFileSystem* fs, const char* path) {
+    char p[2048];
+    if (!path || !path[0]) return RC_INVALID_ARG;
+    full(p, sizeof p, fs->root, path);
+    if (mkdir(p, 0755) != 0) return errno == EEXIST ? RC_ALREADY_EXISTS : RC_PATH_NOT_FOUND;
+    return 0;
+}
+
+static int remove_below(const char* p) {
+    struct stat st;
+    if (stat(p, &st) != 0) return -1;
+    if (S_ISDIR(st.st_mode)) {
+        DIR* d = opendir(p);
+        if (d) {
+            const struct dirent* e;
+            while ((e = readdir(d)) != NULL) {
+                if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+                char sub[2048];
+                snprintf(sub, sizeof sub, "%s/%s", p, e->d_name);
+                remove_below(sub);
+            }
+            closedir(d);
+        }
+        return rmdir(p);
+    }
+    return unlink(p);
+}
+
+Result fsFsDeleteDirectoryRecursively(FsFileSystem* fs, const char* path) {
+    char p[2048];
+    if (!path || !path[0]) return RC_INVALID_ARG;
+    full(p, sizeof p, fs->root, path);
+    struct stat st;
+    if (stat(p, &st) != 0) return RC_PATH_NOT_FOUND;
+    return remove_below(p) == 0 ? 0 : RC_IO;
 }
 
 Result fsFsGetFreeSpace(FsFileSystem* fs, const char* path, s64* out) {

@@ -28,7 +28,7 @@ endif
 TARGET		:=	cheeky-nands$(if $(filter switch2,$(PLATFORM)),-switch2)
 APP_TITLE	:=	cheeky-nands
 APP_AUTHOR	:=	ave
-APP_VERSION	:=	0.1
+APP_VERSION	:=	0.2
 BUILD		:=	build$(if $(filter switch2,$(PLATFORM)),-switch2)
 SOURCES		:=	source
 DATA		:=	data

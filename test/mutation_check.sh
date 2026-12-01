@@ -24,13 +24,27 @@ MUT_CFLAGS="-std=c11 -Wall -Wextra -g -O1 $SAN $NBE_HOST_CFLAGS -DNBE_TEST_TMPDI
 # shellcheck disable=SC2086
 MUTATE="${PYTHON:-uv run --no-project --quiet python} test/mutate.py"
 
-# Build $1 as bis.c and run the suite. Exit status: the suite's, or 99 when the build failed.
+# Build $1 as bis.c and run both engine suites: the raw dumper's and the filesystem copy's (a
+# change in bis.c can show up in either). Exit status: the suites', or 99 when the build failed.
 build_and_run() {
-    rm -rf build-host/mut/tmp build-host/mut/test_bis
+    rm -rf build-host/mut/tmp build-host/mut/test_bis build-host/mut/test_bisfs
     # shellcheck disable=SC2086
-    $CC $MUT_CFLAGS "$1" source/nbe_fmt.c source/net.c test/shim/shim.c test/test_bis.c \
+    $CC $MUT_CFLAGS "$1" source/bisfs.c source/nbe_fmt.c source/net.c test/shim/shim.c test/test_bis.c \
         -o build-host/mut/test_bis 2> build-host/mut/cc.log || return 99
-    timeout 120 ./build-host/mut/test_bis > build-host/mut/out.txt 2>&1
+    # shellcheck disable=SC2086
+    $CC $MUT_CFLAGS "$1" source/bisfs.c source/nbe_fmt.c test/shim/shim.c test/test_bisfs.c \
+        -o build-host/mut/test_bisfs 2>> build-host/mut/cc.log || return 99
+    timeout 120 ./build-host/mut/test_bis > build-host/mut/out.txt 2>&1 || return $?
+    timeout 120 ./build-host/mut/test_bisfs >> build-host/mut/out.txt 2>&1
+}
+
+# Build $1 as bisfs.c and run the filesystem-copy suite.
+build_and_run_fs() {
+    rm -rf build-host/mut/tmp build-host/mut/test_bisfs
+    # shellcheck disable=SC2086
+    $CC $MUT_CFLAGS "$1" source/bis.c source/nbe_fmt.c test/shim/shim.c test/test_bisfs.c \
+        -o build-host/mut/test_bisfs 2> build-host/mut/cc.log || return 99
+    timeout 120 ./build-host/mut/test_bisfs > build-host/mut/out.txt 2>&1
 }
 
 echo "baseline: the unmutated engine with the mutants' flags"
@@ -58,7 +72,7 @@ build_and_run_ui() { # $1 = main.c: 0 when every scenario passes, else its statu
     # shellcheck disable=SC2086
     $CC $MUT_UI_CFLAGS -Dmain=nbe_app_main -c "$1" -o build-host/mut/main_ui.o 2> build-host/mut/cc.log || return 99
     # shellcheck disable=SC2086
-    $CC $MUT_UI_CFLAGS source/bis.c source/nbe_fmt.c test/shim/shim.c test/ui_shim.c \
+    $CC $MUT_UI_CFLAGS source/bis.c source/bisfs.c source/nbe_fmt.c test/shim/shim.c test/ui_shim.c \
         test/net_stub.c test/test_ui.c build-host/mut/main_ui.o -o build-host/mut/test_ui \
         2> build-host/mut/cc.log || return 99
     for s in $(build-host/mut/test_ui --list); do
@@ -74,11 +88,27 @@ build_and_run_ui() { # $1 = main.c: 0 when every scenario passes, else its statu
 build_and_run_transport() { # $1 = net.c: 0 when the checks pass, else their status, or 99
     rm -f build-host/mut/test_transport
     # shellcheck disable=SC2086
-    $CC $MUT_CFLAGS "$1" source/bis.c source/nbe_fmt.c test/shim/shim.c test/test_transport.c \
+    $CC $MUT_CFLAGS "$1" source/bis.c source/bisfs.c source/nbe_fmt.c test/shim/shim.c test/test_transport.c \
         -Wl,--wrap=poll -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=fcntl \
         -o build-host/mut/test_transport 2> build-host/mut/cc.log || return 99
     timeout 120 ./build-host/mut/test_transport > build-host/mut/out.txt 2>&1
 }
+
+echo "baseline: the unmutated filesystem copy"
+if build_and_run_fs source/bisfs.c; then
+    echo "  passed: $(tail -n 1 build-host/mut/out.txt)"
+else
+    rc=$?
+    echo "  DID NOT PASS, so no filesystem mutation result below would mean anything:"
+    if [ "$rc" -eq 99 ]; then
+        sed 's/^/    /' build-host/mut/cc.log | tail -n 15
+    else
+        grep "FAIL" build-host/mut/out.txt | head -n 15 | sed 's/^/    /'
+        echo "    $(tail -n 1 build-host/mut/out.txt)"
+    fi
+    rm -rf build-host/mut
+    exit 2
+fi
 
 echo "baseline: the unmutated UI, every scenario"
 if build_and_run_ui source/main.c; then
@@ -123,6 +153,32 @@ caught_because() {
     fi
     grep -m 1 -E 'ERROR: [A-Za-z]*Sanitizer|runtime error|Segmentation fault|Aborted' build-host/mut/out.txt \
         || printf 'it failed without a message'
+}
+
+# mutate_fs <name>: the same, for source/bisfs.c and the filesystem-copy suite.
+mutate_fs() {
+    printf "  %-58s " "$1"
+    # shellcheck disable=SC2086
+    if ! why=$($MUTATE source/bisfs.c build-host/mut/bisfs.c 2>&1); then
+        echo "INVALID: $why"
+        invalid=$((invalid + 1))
+        return
+    fi
+    build_and_run_fs build-host/mut/bisfs.c
+    rc=$?
+    if [ "$rc" -eq 99 ]; then
+        echo "INVALID: the mutant does not compile: $(grep -m 1 'error:' build-host/mut/cc.log)"
+        invalid=$((invalid + 1))
+    elif [ "$rc" -eq 124 ]; then
+        echo "caught: it did not end by itself, and was stopped after two minutes"
+        caught=$((caught + 1))
+    elif [ "$rc" -eq 0 ]; then
+        echo "NOT CAUGHT"
+        missed=$((missed + 1))
+    else
+        echo "caught: $(caught_because)"
+        caught=$((caught + 1))
+    fi
 }
 
 # mutate <name>: the mutation (original text, a line ===>, replacement) on stdin.
@@ -345,6 +401,92 @@ M
 mutate "a start beyond the end of the partition is accepted" <<'M'
     if (!is_whole && rng_start >= source_size) { // a whole dump of an empty partition is fine
 ===>    if (false && !is_whole && rng_start >= source_size) { // a whole dump of an empty partition is fine
+M
+
+# ---- filesystem partitions ---------------------------------------------------------------------
+
+mutate "a filesystem row's raw size is counted as a raw total" <<'M'
+        if (ok && p->kind == BisKind_Raw) {
+===>        if (ok) {
+M
+mutate "the scan does not ask the filesystems" <<'M'
+    bisfs_probe_table(t);
+===>    (void)t;
+M
+
+mutate_fs "the mount path is not an absolute path" <<'M'
+#define FS_MOUNT_PATH "/"
+===>#define FS_MOUNT_PATH "nbe"
+M
+mutate_fs "'.' and '..' are taken for entries" <<'M'
+            if (!name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+===>            if (!name[0]) continue;
+M
+mutate_fs "one entry batch shared by every recursion level" <<'M'
+        rc = fsDirRead(&dir, &n, FS_TREE_BATCH, g_ents[depth]);
+===>        rc = fsDirRead(&dir, &n, FS_TREE_BATCH, g_ents[0]);
+M
+mutate_fs "a path below the root loses its parent" <<'M'
+    const int n = at_root ? snprintf(out, cap, "/%s", name)
+                          : snprintf(out, cap, "%s/%s", base, name);
+===>    const int n = snprintf(out, cap, "/%s", name);
+M
+mutate_fs "each chunk skips a byte of the source" <<'M'
+        sha256ContextUpdate(&sha, g_fs_chunk, n);
+        off += (s64)n;
+        st->done_bytes += (s64)n;
+===>        sha256ContextUpdate(&sha, g_fs_chunk, n);
+        off += (s64)n + 1;
+        st->done_bytes += (s64)n;
+M
+mutate_fs "copied files are created empty" <<'M'
+    rc = fsFsCreateFile(st->sd, target, size, 0);
+===>    rc = fsFsCreateFile(st->sd, target, 0, 0);
+M
+mutate_fs "the length of the copied file is not checked" <<'M'
+    if (got_size != size) {
+===>    if (false && got_size != size) {
+M
+mutate_fs "the bytes read back are not compared" <<'M'
+    if (memcmp(hash, check, sizeof hash) != 0) {
+===>    if (false) {
+M
+mutate_fs "a cancel is not remembered" <<'M'
+        st->cancel = true;
+        return false;
+===>        return false;
+M
+mutate_fs "a failing walk still replaces the earlier copy" <<'M'
+    if (R_FAILED(r->rc)) {
+        setmsg(r->message, sizeof r->message, "walking %s (at %s) failed", p->name, r->rel);
+        goto cleanup;
+    }
+===>    if (false) {
+        setmsg(r->message, sizeof r->message, "walking %s (at %s) failed", p->name, r->rel);
+        goto cleanup;
+    }
+M
+mutate_fs "an oversize file is copied anyway" <<'M'
+    if (size >= (s64)BIS_PART_SIZE) {
+        st->skipped_oversize++;
+===>    if (false) {
+        st->skipped_oversize++;
+M
+mutate_fs "no cleanup after a failed copy" <<'M'
+    if (!ok && replacing) {
+===>    if (!ok && replacing && false) {
+M
+mutate_fs "the manifest loses the folder name" <<'M'
+        tw_printf(&st->sha, "%s  %s%s\n", hex, st->folder, path);
+===>        tw_printf(&st->sha, "%s  %s\n", hex, rel_of(path));
+M
+mutate_fs "an incomplete copy is reported as ok" <<'M'
+        tw_printf(&w, "status=%s\n", r->skipped ? "incomplete" : "ok");
+===>        tw_printf(&w, "status=ok\n");
+M
+mutate_fs "the filesystem's bytes are left out of the table totals" <<'M'
+            t->fs_total += tree.bytes;
+===>            t->fs_total += 0;
 M
 
 # ---- the network reader ------------------------------------------------------------------------

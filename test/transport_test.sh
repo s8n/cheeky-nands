@@ -11,7 +11,7 @@ mkdir -p build-host
 
 # shellcheck disable=SC2086
 $CC -std=c11 -Wall -Wextra -Werror -g -O1 $SAN $NBE_HOST_CFLAGS \
-    source/net.c source/bis.c source/nbe_fmt.c test/shim/shim.c test/test_transport.c \
+    source/net.c source/bis.c source/bisfs.c source/nbe_fmt.c test/shim/shim.c test/test_transport.c \
     -Wl,--wrap=poll -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=fcntl \
     -o build-host/test_transport
 # A minute at most: these checks take well under a second, so one that is still running then

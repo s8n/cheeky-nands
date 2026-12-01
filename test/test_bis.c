@@ -812,9 +812,13 @@ static void test_scan_truncated(void) {
     bis_scan(&t);
     CHECK(t.count == BIS_MAX_PARTITIONS && t.truncated, "%d rows, truncated=%d", t.count,
           t.truncated);
-    CHECK(t.openable_count == BIS_MAX_PARTITIONS &&
-              t.openable_total == (s64)BIS_MAX_PARTITIONS * 512,
+    // Id 28 is a filesystem row (BisKind_Fs): it is listed, but its raw size is not part of
+    // the raw totals even here, where OpenBisStorage would hand it out.
+    CHECK(t.openable_count == BIS_MAX_PARTITIONS - 1 &&
+              t.openable_total == (s64)(BIS_MAX_PARTITIONS - 1) * 512,
           "%d openable, %lld bytes", t.openable_count, (long long)t.openable_total);
+    CHECK(t.parts[28].id == 28 && t.parts[28].kind == BisKind_Fs,
+          "id 28 is not a filesystem row in the truncated table");
     CHECK(t.parts[t.count - 1].id == BIS_MAX_PARTITIONS - 1, "last row is id %u",
           t.parts[t.count - 1].id);
     for (int i = 1; i < t.count; i++)

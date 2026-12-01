@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include "bisfs.h"
 #include "nbe_fmt.h"
 
 // ---------------------------------------------------------------------------------------------
@@ -18,29 +19,30 @@ typedef struct {
     u32 id;
     const char* name;
     const char* alias;
+    BisKind kind;
 } BisKnown;
 
 static const BisKnown g_known[] = {
-    {  0, "BootPartition1Root",              "BOOT0" },
-    { 10, "BootPartition2Root",              "BOOT1" },
-    { 20, "UserDataRoot",                    NULL },
-    { 21, "BootConfigAndPackage2Part1",      "BCPKG2-1-Normal-Main" },
-    { 22, "BootConfigAndPackage2Part2",      "BCPKG2-2-Normal-Sub" },
-    { 23, "BootConfigAndPackage2Part3",      "BCPKG2-3-SafeMode-Main" },
-    { 24, "BootConfigAndPackage2Part4",      "BCPKG2-4-SafeMode-Sub" },
-    { 25, "BootConfigAndPackage2Part5",      "BCPKG2-5-Repair-Main" },
-    { 26, "BootConfigAndPackage2Part6",      "BCPKG2-6-Repair-Sub" },
-    { 27, "CalibrationBinary",               "PRODINFO" },
-    { 28, "CalibrationFile",                 "PRODINFOF" },
-    { 29, "SafeMode",                        "SAFE" },
-    { 30, "User",                            "USER" },
-    { 31, "System",                          "SYSTEM" },
-    { 32, "SystemProperEncryption",          NULL },
-    { 33, "SystemProperPartition",           NULL },
-    { 34, "SignedSystemPartitionOnSafeMode", NULL },
-    { 35, "DeviceTreeBlob",                  NULL },
-    { 36, "System0",                         NULL },
-    { 39, "Switch2Unidentified39",           NULL },
+    {  0, "BootPartition1Root",              "BOOT0", BisKind_Raw },
+    { 10, "BootPartition2Root",              "BOOT1", BisKind_Raw },
+    { 20, "UserDataRoot",                    NULL, BisKind_Raw },
+    { 21, "BootConfigAndPackage2Part1",      "BCPKG2-1-Normal-Main", BisKind_Raw },
+    { 22, "BootConfigAndPackage2Part2",      "BCPKG2-2-Normal-Sub", BisKind_Raw },
+    { 23, "BootConfigAndPackage2Part3",      "BCPKG2-3-SafeMode-Main", BisKind_Raw },
+    { 24, "BootConfigAndPackage2Part4",      "BCPKG2-4-SafeMode-Sub", BisKind_Raw },
+    { 25, "BootConfigAndPackage2Part5",      "BCPKG2-5-Repair-Main", BisKind_Raw },
+    { 26, "BootConfigAndPackage2Part6",      "BCPKG2-6-Repair-Sub", BisKind_Raw },
+    { 27, "CalibrationBinary",               "PRODINFO", BisKind_Raw },
+    { 28, "CalibrationFile",                 "PRODINFOF", BisKind_Fs },
+    { 29, "SafeMode",                        "SAFE", BisKind_Raw },
+    { 30, "User",                            "USER", BisKind_Raw },
+    { 31, "System",                          "SYSTEM", BisKind_Raw },
+    { 32, "SystemProperEncryption",          NULL, BisKind_Raw },
+    { 33, "SystemProperPartition",           NULL, BisKind_Raw },
+    { 34, "SignedSystemPartitionOnSafeMode", NULL, BisKind_Raw },
+    { 35, "DeviceTreeBlob",                  NULL, BisKind_Raw },
+    { 36, "System0",                         NULL, BisKind_Raw },
+    { 39, "Switch2Unidentified39",           NULL, BisKind_Raw },
 };
 
 static const BisKnown* find_known(u32 id) {
@@ -200,6 +202,7 @@ void bis_scan_as(BisTable* t, bool switch2) {
         p->openable = ok;
         p->open_rc = rc;
         p->size = ok ? size : 0;
+        p->kind = k ? k->kind : BisKind_Raw;
         if (k) {
             snprintf(p->name, sizeof p->name, "%s", k->name);
             p->alias = k->alias;
@@ -207,11 +210,17 @@ void bis_scan_as(BisTable* t, bool switch2) {
             snprintf(p->name, sizeof p->name, "Unknown_%u", id);
             p->alias = NULL;
         }
-        if (ok) {
+        // A filesystem row is dumped as its file tree, never as raw bytes: its size does not
+        // belong in the raw total, even where OpenBisStorage would hand out the partition.
+        if (ok && p->kind == BisKind_Raw) {
             t->openable_count++;
             t->openable_total += size;
         }
     }
+
+    // Ask the filesystems FS will mount. This walks them, so that the list and ALL know how
+    // much a copy is before anything is written.
+    bisfs_probe_table(t);
 }
 
 // ---------------------------------------------------------------------------------------------
