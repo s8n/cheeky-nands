@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Pull partition bytes from a console that runs nand-backup-experiments with its network
-reader on (ZR in the app).
+"""Pull partition bytes from a console running cheeky-nands with its network reader on
+(ZR in the app) or its USB raw reader on (L in the app, via --usb or usb_pull.py).
 
     net_pull.py [--host IP] [--port N] ping
     net_pull.py [--host IP] [--port N] list [--out FILE]
@@ -8,6 +8,7 @@ reader on (ZR in the app).
                                                          [--verify auto|yes|no] [--force]
     net_pull.py [--host IP] [--port N] verify <id> <start> <length> <file> [--piece N] [--count N]
                                                                           [--reread N]
+    net_pull.py --usb [--vid HEX] [--pid HEX] [--usb-chunk N] <command> ...
 
 <length> is a number of bytes, or end (the same as 0) for the rest of the partition.
 Numbers may be decimal (30, 1048576) or hex with 0x (0x1e, 0x100000).
@@ -33,6 +34,7 @@ console hashes: a piece whose hash changes in between is one the console writes 
 The console only reads NAND. The requests it takes are ping, list, read and hash.
 """
 import argparse
+import errno
 import hashlib
 import operator
 import os
@@ -44,6 +46,11 @@ import time
 
 DEFAULT_HOST = "10.69.68.225"
 DEFAULT_PORT = 28900
+DEFAULT_USB_VID = 0x057E
+DEFAULT_USB_PID = 0x3000
+DEFAULT_USB_CHUNK = 256 << 10
+USB_SYNC_MAX_DISCARD = 4 << 20
+USB_SLICE_MS = 1000
 CHUNK = 1 << 20
 PROGRESS_EVERY = 5.0 # seconds between progress lines while bytes come in
 HASH_EVERY = 30.0    # seconds between notes while the console hashes and nothing comes
@@ -110,88 +117,448 @@ class Heartbeat:
             log("%s: %d s so far" % (self.text, waited))
 
 
+def _import_usb():
+    try:
+        import usb.core as usb_core
+        import usb.util as usb_util
+    except ImportError as e:
+        raise OSError(
+            "USB mode requires pyusb and libusb (try: pip install pyusb, or uv run usb_pull.py): %s"
+            % e
+        )
+    return usb_core, usb_util
+
+
+def _is_usb_timeout(usb_core, exc):
+    timeout_cls = getattr(usb_core, "USBTimeoutError", ())
+    return (timeout_cls and isinstance(exc, timeout_cls)) or getattr(exc, "errno", None) == errno.ETIMEDOUT
+
+
+class UsbStream:
+    """Buffered byte stream over a USB Bulk IN endpoint."""
+
+    def __init__(self, session, timeout):
+        self.session = session
+        self.timeout = timeout
+        self.buf = bytearray()
+        self.pos = 0
+
+    def set_timeout(self, timeout):
+        self.timeout = timeout
+
+    def _compact(self):
+        if self.pos >= len(self.buf):
+            self.buf.clear()
+            self.pos = 0
+        elif self.pos >= (1 << 20):
+            del self.buf[:self.pos]
+            self.pos = 0
+
+    def _fill(self):
+        usb_core = self.session.usb_core
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
+        while True:
+            if deadline is None:
+                slice_ms = USB_SLICE_MS
+            else:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("USB read timed out after %.1f s" % self.timeout)
+                slice_ms = max(1, min(USB_SLICE_MS, int(rem * 1000)))
+            try:
+                data = self.session.dev.read(
+                    self.session.ep_in.bEndpointAddress,
+                    self.session.read_size,
+                    timeout=slice_ms,
+                )
+            except usb_core.USBError as e:
+                if _is_usb_timeout(usb_core, e):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("USB read timed out after %.1f s" % self.timeout)
+                    continue
+                if e.errno == errno.EPIPE:
+                    try:
+                        self.session.dev.clear_halt(self.session.ep_in.bEndpointAddress)
+                    except usb_core.USBError:
+                        pass
+                    raise ConnectionError("USB Bulk IN stalled (cleared halt)")
+                if e.errno in (errno.ENODEV, errno.EIO, errno.ESHUTDOWN, errno.ENOENT):
+                    self.session.close()
+                    raise ConnectionError("USB device disconnected: %s" % e)
+                raise ConnectionError("USB read failed: %s" % e)
+            if not data:
+                # 0-byte ZLP separates messages; keep reading until real payload arrives.
+                continue
+            self.buf.extend(data)
+            return
+
+    def read(self, n):
+        if self.pos >= len(self.buf):
+            self._fill()
+        end = min(len(self.buf), self.pos + n)
+        out = bytes(self.buf[self.pos:end])
+        self.pos = end
+        self._compact()
+        return out
+
+    def readline(self):
+        while True:
+            nl = self.buf.find(b"\n", self.pos)
+            if nl >= 0:
+                end = nl + 1
+                out = bytes(self.buf[self.pos:end])
+                self.pos = end
+                self._compact()
+                return out
+            self._fill()
+
+
+class UsbSession:
+    """Lazy PyUSB session speaking the line+blob protocol with \\x18SYNC framing."""
+
+    def __init__(self, vid, pid, chunk):
+        self.vid = vid
+        self.pid = pid
+        self.chunk = max(512, chunk)
+        self.usb_core = None
+        self.usb_util = None
+        self.dev = None
+        self.intf_num = None
+        self.ep_in = None
+        self.ep_out = None
+        self.in_mps = 512
+        self.out_mps = 512
+        self.read_size = self.chunk
+
+    def _find_device(self, usb_core):
+        tried = []
+        last_err = None
+
+        try:
+            import libusb_package
+            pkg_backend = libusb_package.get_libusb1_backend()
+        except Exception:
+            pkg_backend = None
+        if pkg_backend is not None:
+            tried.append("libusb_package")
+            try:
+                dev = usb_core.find(idVendor=self.vid, idProduct=self.pid, backend=pkg_backend)
+                if dev is not None:
+                    return dev, tried
+            except usb_core.USBError as e:
+                last_err = e
+
+        try:
+            import usb.backend.libusb1 as usb_libusb1
+            sys_backend = usb_libusb1.get_backend()
+        except Exception:
+            sys_backend = None
+        if sys_backend is not None:
+            tried.append("libusb1")
+            try:
+                dev = usb_core.find(idVendor=self.vid, idProduct=self.pid, backend=sys_backend)
+                if dev is not None:
+                    return dev, tried
+            except usb_core.USBError as e:
+                last_err = e
+
+        try:
+            dev = usb_core.find(idVendor=self.vid, idProduct=self.pid)
+            tried.append("default")
+            if dev is not None:
+                return dev, tried
+        except usb_core.NoBackendError as e:
+            if not tried:
+                raise ConnectionError(
+                    "no libusb backend found (install libusb or `pip install libusb-package`): %s" % e
+                )
+        except usb_core.USBError as e:
+            last_err = e
+
+        if last_err is not None:
+            if last_err.errno == errno.EACCES:
+                raise ConnectionError(
+                    "permission denied opening USB %04X:%04X; on Linux add a udev rule: "
+                    'SUBSYSTEM=="usb", ATTR{idVendor}=="%04x", ATTR{idProduct}=="%04x", MODE="0666"'
+                    % (self.vid, self.pid, self.vid, self.pid)
+                )
+            raise ConnectionError("failed to open USB device: %s" % last_err)
+
+        return None, tried
+
+    def open(self):
+        usb_core, usb_util = _import_usb()
+        self.usb_core = usb_core
+        self.usb_util = usb_util
+        dev, tried = self._find_device(usb_core)
+
+        if dev is None:
+            raise ConnectionError(
+                "USB device %04X:%04X not found (backends tried: %s). Press [L] on the console to "
+                "enable the USB raw reader, check the data cable, and on Windows install WinUSB "
+                "via Zadig."
+                % (self.vid, self.pid, ", ".join(tried) or "none")
+            )
+
+        try:
+            if dev.is_kernel_driver_active(0):
+                dev.detach_kernel_driver(0)
+        except (NotImplementedError, usb_core.USBError):
+            pass
+
+        cfg = None
+        try:
+            cfg = dev.get_active_configuration()
+        except usb_core.USBError:
+            pass
+        if cfg is None:
+            try:
+                dev.set_configuration()
+            except usb_core.USBError:
+                pass
+            try:
+                cfg = dev.get_active_configuration()
+            except usb_core.USBError as e:
+                if e.errno == errno.EACCES:
+                    raise ConnectionError(
+                        "permission denied accessing USB %04X:%04X; on Linux add a udev rule: "
+                        'SUBSYSTEM=="usb", ATTR{idVendor}=="%04x", ATTR{idProduct}=="%04x", MODE="0666"'
+                        % (self.vid, self.pid, self.vid, self.pid)
+                    )
+                raise ConnectionError("could not get active USB configuration: %s" % e)
+
+        chosen = None
+        fallback = None
+        for intf in cfg:
+            ep_in = usb_util.find_descriptor(
+                intf,
+                custom_match=lambda ep: (
+                    usb_util.endpoint_direction(ep.bEndpointAddress) == usb_util.ENDPOINT_IN
+                    and usb_util.endpoint_type(ep.bmAttributes) == usb_util.ENDPOINT_TYPE_BULK
+                ),
+            )
+            ep_out = usb_util.find_descriptor(
+                intf,
+                custom_match=lambda ep: (
+                    usb_util.endpoint_direction(ep.bEndpointAddress) == usb_util.ENDPOINT_OUT
+                    and usb_util.endpoint_type(ep.bmAttributes) == usb_util.ENDPOINT_TYPE_BULK
+                ),
+            )
+            if ep_in is not None and ep_out is not None:
+                if fallback is None:
+                    fallback = (intf, ep_in, ep_out)
+                if getattr(intf, "bInterfaceClass", None) == 0xFF:
+                    chosen = (intf, ep_in, ep_out)
+                    break
+        if chosen is None:
+            chosen = fallback
+        if chosen is None:
+            raise ConnectionError("USB device %04X:%04X has no bulk IN/OUT interface" % (self.vid, self.pid))
+
+        intf, ep_in, ep_out = chosen
+        try:
+            usb_util.claim_interface(dev, intf.bInterfaceNumber)
+        except usb_core.USBError as e:
+            if e.errno == errno.EACCES:
+                raise ConnectionError(
+                    "permission denied claiming USB %04X:%04X; on Linux add a udev rule: "
+                    'SUBSYSTEM=="usb", ATTR{idVendor}=="%04x", ATTR{idProduct}=="%04x", MODE="0666"'
+                    % (self.vid, self.pid, self.vid, self.pid)
+                )
+            raise ConnectionError("failed to claim USB interface: %s" % e)
+
+        self.dev = dev
+        self.intf_num = intf.bInterfaceNumber
+        self.ep_in = ep_in
+        self.ep_out = ep_out
+        self.in_mps = ep_in.wMaxPacketSize or 512
+        self.out_mps = ep_out.wMaxPacketSize or 512
+        base = max(self.chunk, self.in_mps)
+        self.read_size = ((base + self.in_mps - 1) // self.in_mps) * self.in_mps
+
+    def _write_all(self, data, timeout):
+        usb_core = self.usb_core
+        timeout_ms = 0 if timeout is None else max(1, int(timeout * 1000))
+        try:
+            self.dev.write(self.ep_out.bEndpointAddress, data, timeout=timeout_ms)
+            if data and (len(data) % self.out_mps) == 0:
+                self.dev.write(self.ep_out.bEndpointAddress, b"", timeout=timeout_ms)
+        except usb_core.USBError as e:
+            if _is_usb_timeout(usb_core, e):
+                raise TimeoutError("USB write timed out after %.1f s" % timeout)
+            if e.errno == errno.EPIPE:
+                try:
+                    self.dev.clear_halt(self.ep_out.bEndpointAddress)
+                except usb_core.USBError:
+                    pass
+                raise ConnectionError("USB Bulk OUT stalled (cleared halt)")
+            if e.errno in (errno.ENODEV, errno.EIO, errno.ESHUTDOWN, errno.ENOENT):
+                self.close()
+                raise ConnectionError("USB device disconnected: %s" % e)
+            raise ConnectionError("USB write failed: %s" % e)
+
+    def sync_and_send(self, request, timeout):
+        if self.dev is None:
+            self.open()
+        tok = os.urandom(8).hex().encode("ascii")
+        self._write_all(b"\x18SYNC " + tok + b"\n", timeout)
+        marker = b"\x18OK " + tok + b"\n"
+        stream = UsbStream(self, timeout)
+        discarded = 0
+        cleared_stall = False
+        while True:
+            idx = stream.buf.find(marker, stream.pos)
+            if idx >= 0:
+                stream.pos = idx + len(marker)
+                stream._compact()
+                break
+            avail = len(stream.buf) - stream.pos
+            keep = len(marker) - 1
+            if avail > keep:
+                drop = avail - keep
+                stream.pos += drop
+                discarded += drop
+                stream._compact()
+                if discarded > USB_SYNC_MAX_DISCARD:
+                    raise ProtocolError("did not receive USB sync reply after discarding %d bytes" % discarded)
+            try:
+                stream._fill()
+            except ConnectionError as e:
+                if "stalled" in str(e) and not cleared_stall:
+                    cleared_stall = True
+                    continue
+                raise
+        self._write_all(request.encode("ascii") + b"\n", timeout)
+        return stream
+
+    def close(self):
+        dev = self.dev
+        if dev is None:
+            return
+        try:
+            if self.intf_num is not None:
+                self.usb_util.release_interface(dev, self.intf_num)
+        except Exception:
+            pass
+        try:
+            self.usb_util.dispose_resources(dev)
+        except Exception:
+            pass
+        self.dev = None
+        self.intf_num = None
+        self.ep_in = None
+        self.ep_out = None
+
+
+def _read_response(f, request, on_bytes=None, progress=None, on_hash_start=None, on_hash_end=None):
+    heart = None
+    if request.startswith("HASH"):
+        # Nothing comes while the console hashes, and on a large range that takes long.
+        if on_hash_start:
+            on_hash_start()
+        heart = Heartbeat("the console is hashing")
+        heart.start()
+    try:
+        head = f.readline()
+    finally:
+        if heart:
+            heart.stop.set()
+        if on_hash_end:
+            on_hash_end()
+    if not head.endswith(b"\n"):
+        raise ConnectionError("the console closed the connection without answering")
+    head = head.decode("ascii", "replace").rstrip("\r\n")
+    if head.startswith("ERR"):
+        raise Refused("the console refused: " + head)
+
+    if request == "PING":
+        return head
+    if request == "LIST":
+        rows = []
+        line = head # a LIST answer starts with its first row: there is no header line
+        while not line.startswith("END"):
+            if not line.startswith("PART "):
+                raise ProtocolError("unexpected line during LIST: " + line)
+            rows.append(line[5:])
+            raw = f.readline()
+            if not raw.endswith(b"\n"):
+                raise ConnectionError("the console closed the connection during LIST")
+            line = raw.decode("ascii", "replace").rstrip("\r\n")
+        return rows, line
+
+    fields = head.split()
+    try:
+        if fields[0] != "OK":
+            raise ValueError
+        start, length, size = (int(x) for x in fields[1:4])
+    except (ValueError, IndexError):
+        raise ProtocolError("unexpected answer to %s: %s" % (request, head))
+
+    digest = hashlib.sha256()
+    left = length if request.startswith("READ") else 0 # a HASH sends no bytes, only its hash
+    got = 0
+    tick = time.time()
+    while left:
+        data = f.read(min(CHUNK, left))
+        if not data:
+            raise ConnectionError(
+                "the console stopped after %d of %d bytes" % (length - left, length))
+        digest.update(data)
+        left -= len(data)
+        if on_bytes:
+            on_bytes(data)
+            got += len(data)
+            now = time.time()
+            if progress and now - tick >= PROGRESS_EVERY:
+                progress(got, length)
+                tick = now
+    tail = f.readline()
+    if not tail.endswith(b"\n"):
+        raise ConnectionError("the console closed the connection before its hash")
+    tail = tail.decode("ascii", "replace").strip()
+    if not tail.startswith("SHA256 ") or len(tail) != 7 + 64:
+        raise ProtocolError("no hash after the answer to %s: %r" % (request, tail))
+    if request.startswith("READ") and tail[7:] != digest.hexdigest():
+        # A READ's hash is of the bytes that came; a HASH's is of the range, and is the result.
+        raise ProtocolError("hash mismatch: the console says %s, the bytes hash to %s"
+                            % (tail[7:], digest.hexdigest()))
+    return tail[7:], start, length, size
+
+
 def ask(a, request, on_bytes=None, progress=None):
-    """Send one request line on a connection of its own and read the answer.
+    """Send one request line on a connection of its own (or USB session) and read the answer.
 
     PING: the answer line. LIST: (rows, end line). READ and HASH: (sha256 hex, start, length,
     partition size). While the bytes of a READ come in, progress(bytes so far, length) is
     called every PROGRESS_EVERY seconds.
     Raises Refused or ProtocolError, ConnectionError, socket.timeout or OSError.
     """
+    if getattr(a, "usb", False):
+        session = getattr(a, "_usb_session", None)
+        if session is None:
+            session = UsbSession(a.vid, a.pid, a.usb_chunk)
+            a._usb_session = session
+        f = session.sync_and_send(request, timeout=a.timeout)
+        return _read_response(
+            f,
+            request,
+            on_bytes=on_bytes,
+            progress=progress,
+            on_hash_start=lambda: f.set_timeout(None),
+            on_hash_end=lambda: f.set_timeout(a.timeout),
+        )
+
     s = socket.create_connection((a.host, a.port), timeout=a.timeout)
     try:
         f = s.makefile("rb")
         s.sendall(request.encode("ascii") + b"\n")
-
-        heart = None
-        if request.startswith("HASH"):
-            # Nothing comes while the console hashes, and on a large range that takes long.
-            s.settimeout(None)
-            heart = Heartbeat("the console is hashing")
-            heart.start()
-        try:
-            head = f.readline()
-        finally:
-            if heart:
-                heart.stop.set()
-        if not head.endswith(b"\n"):
-            raise ConnectionError("the console closed the connection without answering")
-        head = head.decode("ascii", "replace").rstrip("\r\n")
-        if head.startswith("ERR"):
-            raise Refused("the console refused: " + head)
-
-        if request == "PING":
-            return head
-        if request == "LIST":
-            rows = []
-            line = head # a LIST answer starts with its first row: there is no header line
-            while not line.startswith("END"):
-                if not line.startswith("PART "):
-                    raise ProtocolError("unexpected line during LIST: " + line)
-                rows.append(line[5:])
-                raw = f.readline()
-                if not raw.endswith(b"\n"):
-                    raise ConnectionError("the console closed the connection during LIST")
-                line = raw.decode("ascii", "replace").rstrip("\r\n")
-            return rows, line
-
-        fields = head.split()
-        try:
-            if fields[0] != "OK":
-                raise ValueError
-            start, length, size = (int(x) for x in fields[1:4])
-        except (ValueError, IndexError):
-            raise ProtocolError("unexpected answer to %s: %s" % (request, head))
-
-        digest = hashlib.sha256()
-        left = length if request.startswith("READ") else 0 # a HASH sends no bytes, only its hash
-        got = 0
-        tick = time.time()
-        while left:
-            data = f.read(min(CHUNK, left))
-            if not data:
-                raise ConnectionError(
-                    "the console stopped after %d of %d bytes" % (length - left, length))
-            digest.update(data)
-            left -= len(data)
-            if on_bytes:
-                on_bytes(data)
-                got += len(data)
-                now = time.time()
-                if progress and now - tick >= PROGRESS_EVERY:
-                    progress(got, length)
-                    tick = now
-        tail = f.readline()
-        if not tail.endswith(b"\n"):
-            raise ConnectionError("the console closed the connection before its hash")
-        tail = tail.decode("ascii", "replace").strip()
-        if not tail.startswith("SHA256 ") or len(tail) != 7 + 64:
-            raise ProtocolError("no hash after the answer to %s: %r" % (request, tail))
-        if request.startswith("READ") and tail[7:] != digest.hexdigest():
-            # A READ's hash is of the bytes that came; a HASH's is of the range, and is the result.
-            raise ProtocolError("hash mismatch: the console says %s, the bytes hash to %s"
-                                % (tail[7:], digest.hexdigest()))
-        return tail[7:], start, length, size
+        return _read_response(
+            f,
+            request,
+            on_bytes=on_bytes,
+            progress=progress,
+            on_hash_start=lambda: s.settimeout(None),
+        )
     finally:
         s.close()
 
@@ -215,7 +582,8 @@ def cmd_list(a):
     if end != "END":
         lines.append(end)
     lines.append("")
-    lines.append("pull one with: net_pull.py read <id> <start> <length|end> <file>")
+    tool = "usb_pull.py" if getattr(a, "usb", False) else "net_pull.py"
+    lines.append("pull one with: %s read <id> <start> <length|end> <file>" % tool)
     text = "\n".join(lines)
     print(text)
     if a.out:
@@ -428,11 +796,19 @@ def cmd_read(a):
         % (a.file, fmt(have), a.id, a.start, end, digest))
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+def main(argv=None, default_usb=False, prog=None):
+    p = argparse.ArgumentParser(prog=prog, description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--host", default=DEFAULT_HOST, help="the console (default %(default)s)")
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help="default %(default)s")
+    p.add_argument("--usb", action="store_true", default=default_usb,
+                   help="talk over USB bulk (L in the app) instead of TCP")
+    p.add_argument("--vid", type=lambda x: int(x, 0), default=DEFAULT_USB_VID,
+                   help="USB vendor ID (default 0x%04x)" % DEFAULT_USB_VID)
+    p.add_argument("--pid", type=lambda x: int(x, 0), default=DEFAULT_USB_PID,
+                   help="USB product ID (default 0x%04x)" % DEFAULT_USB_PID)
+    p.add_argument("--usb-chunk", type=lambda x: int(x, 0), default=DEFAULT_USB_CHUNK,
+                   help="USB Bulk IN read size in bytes (default %d)" % DEFAULT_USB_CHUNK)
     p.add_argument("--timeout", type=float, default=60.0,
                    help="seconds to wait for the console and between its bytes "
                         "(default %(default)s)")
@@ -466,7 +842,8 @@ def main():
                          "from the file's; for at most this many pieces (default %(default)s, 0: none)")
     pv.add_argument("--count", type=int, default=0,
                     help="check only this many pieces, spread over the range (default: all)")
-    a = p.parse_args()
+    a = p.parse_args(argv)
+    a._usb_session = None
     try:
         if a.command == "ping":
             cmd_ping(a)
@@ -480,6 +857,9 @@ def main():
         sys.exit("%s: %s" % (a.command, e))
     except KeyboardInterrupt:
         sys.exit("interrupted")
+    finally:
+        if a._usb_session is not None:
+            a._usb_session.close()
 
 
 if __name__ == "__main__":

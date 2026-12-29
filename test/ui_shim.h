@@ -75,6 +75,16 @@ void ui_net_nonblocking(bool yes);
 const char* ui_net_sent(void); // everything the app sent to readers, in order
 int ui_net_listen_calls(void);
 
+// ---- USB MTP and raw transport stub (test/usb_stub.c) ----------------------------------------
+void ui_usb_reset(void);
+void ui_usb_set_open_rc(Result rc);
+void ui_usb_set_link(bool configured, int speed);
+void ui_usb_request(const char* line);
+void ui_usb_silent(int before_call, int seconds);
+void ui_usb_disconnect_on_send(bool yes);
+void ui_usb_interrupt_on_send(bool yes);
+int ui_usb_mtp_steps(void);
+
 // ---- sleep -----------------------------------------------------------------------------------
 // From then on appletSetAutoSleepDisabled() fails; the app goes on without it.
 void ui_sleep_refused(void);

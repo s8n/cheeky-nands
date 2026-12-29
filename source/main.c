@@ -13,6 +13,8 @@
 #include "bisfs.h"
 #include "nbe_fmt.h"
 #include "net.h"
+#include "usb.h"
+#include "mtp.h"
 
 #define OUT_DIR "/cheeky-nands" // as the SD card's FsFileSystem sees it
 #ifndef NBE_SD_MOUNT
@@ -65,6 +67,11 @@ static bool g_net_ready;   // the socket driver has been started
 #define SECOND_NS 1000000000ULL
 static const char* g_net_let_go; // why the last connection was let go of, or NULL
 static bool g_net_said_blocking; // the warning about sockets that cannot be made non-blocking
+static bool g_usb_connected;
+static bool g_serving_usb;
+static UsbConn* g_usb_active;
+static const char* g_usb_let_go;
+static u64 g_usb_shown_second = ~0ULL;
 
 // ---------------------------------------------------------------------------------------------
 // Screen
@@ -171,11 +178,13 @@ static void draw_menu(void) {
         snprintf(net, sizeof net, "ON, port %d", NBE_NET_PORT);
     else
         snprintf(net, sizeof net, "OFF");
+    const char* usb = usb_speed_short(usb_mode(), usb_speed());
     if (g_have_free) {
         nbe_fmt_size(sz, sizeof sz, g_free);
-        snprintf(line, sizeof line, "SD free %s  -> sdmc:%s/  net: %s", sz, OUT_DIR, net);
+        snprintf(line, sizeof line, "SD free %s  -> sdmc:%s/  net: %s  usb: %s", sz, OUT_DIR,
+                 net, usb);
     } else {
-        snprintf(line, sizeof line, "-> sdmc:%s/  net: %s", OUT_DIR, net);
+        snprintf(line, sizeof line, "-> sdmc:%s/  net: %s  usb: %s", OUT_DIR, net, usb);
     }
     put(1, WHITE, line);
 
@@ -278,7 +287,7 @@ static void draw_menu(void) {
              "[A] dump  [X] split >4GiB: %s  [Y] rescan  [ZL] partial dump",
              g_split ? "ON " : "OFF");
     put(g_ch - 2, CYAN, line);
-    put(g_ch - 1, CYAN, "[ZR] network reader  [+] exit");
+    put(g_ch - 1, CYAN, "[ZR] network  [R] USB MTP  [L] USB raw  [+] exit");
     consoleUpdate(NULL);
 }
 
@@ -323,8 +332,10 @@ static void draw_progress(const BisProgress* pg) {
     snprintf(line, sizeof line, "%s v%s", NBE_APP_NAME, NBE_APP_VERSION);
     put(0, CYAN, line);
     if (pg->network) {
-        snprintf(line, sizeof line, "sending over the network: %s (id %u)", pg->part->name,
-                 pg->part->id);
+        snprintf(line, sizeof line,
+                 g_serving_usb ? "sending over USB: %s (id %u)"
+                               : "sending over the network: %s (id %u)",
+                 pg->part->name, pg->part->id);
         put(3, WHITE, line);
         snprintf(line, sizeof line, "request: %s", pg->note ? pg->note : "");
         put(4, WHITE, line);
@@ -414,6 +425,7 @@ static int ask_stop(const char* const* lines, const char* stop_label) {
 static bool cb_progress(void* user, const BisProgress* pg) {
     (void)user;
     if (!appletMainLoop()) return false; // system wants us gone: unwind, removing partial files
+    if (g_serving_usb && g_usb_active && usb_conn_check_abort(g_usb_active)) return false;
 
     padUpdate(&g_pad);
     const u64 k = padGetButtonsDown(&g_pad);
@@ -485,6 +497,72 @@ static void cb_fs_message(void* user, const char* text) {
 }
 
 static const BisFsCallbacks g_fs_cbs = { NULL, cb_fs_progress, cb_fs_message };
+
+static void draw_mtp_progress(const MtpProgress* pg) {
+    char line[NBE_LINE_MAX], a[24], b[24], c[24], eta[16];
+    consoleClear();
+    snprintf(line, sizeof line, "%s v%s", NBE_APP_NAME, NBE_APP_VERSION);
+    put(0, CYAN, line);
+    snprintf(line, sizeof line, "sending over MTP: %s", pg->name ? pg->name : "");
+    put(3, WHITE, line);
+
+    nbe_fmt_size(a, sizeof a, (s64)pg->done);
+    nbe_fmt_size(b, sizeof b, (s64)pg->total);
+    const u64 pct_x10 = pg->total ? pg->done * 1000 / pg->total : 1000;
+    const u64 ms = pg->elapsed_ns / 1000000ULL;
+    const u64 bps = ms ? pg->done * 1000 / ms : 0;
+    nbe_fmt_size(c, sizeof c, (s64)bps);
+    if (bps && pg->total >= pg->done)
+        nbe_fmt_hms(eta, sizeof eta, (pg->total - pg->done) / bps);
+    else
+        snprintf(eta, sizeof eta, "--:--:--");
+    snprintf(line, sizeof line, "%s / %s   %llu.%llu%%   %s/s   ETA %s", a, b,
+             (unsigned long long)(pct_x10 / 10), (unsigned long long)(pct_x10 % 10), c, eta);
+    put(6, WHITE, line);
+
+    int width = g_cw - 4;
+    if (width > NBE_LINE_MAX - 3) width = NBE_LINE_MAX - 3;
+    int fill = (int)(pct_x10 * (u64)width / 1000);
+    if (fill > width) fill = width;
+    int pos = 0;
+    line[pos++] = '[';
+    for (int i = 0; i < width; i++) line[pos++] = i < fill ? '#' : '-';
+    line[pos++] = ']';
+    line[pos] = '\0';
+    put(7, GREEN, line);
+
+    put(9, CYAN, "[B] cancel this transfer");
+    consoleUpdate(NULL);
+}
+
+static bool cb_mtp_progress(void* user, const MtpProgress* pg) {
+    (void)user;
+    if (!appletMainLoop()) return false;
+
+    padUpdate(&g_pad);
+    const u64 k = padGetButtonsDown(&g_pad);
+    if (k & (HidNpadButton_B | HidNpadButton_Plus)) {
+        static const char* const lines[] = {
+            "Stop sending?",
+            "The computer will report an interrupted transfer.",
+        };
+        if (ask_stop(lines, "stop") != 0) return false;
+    }
+
+    const u64 now = bis_now_ns();
+    if (now - g_last_draw >= 100000000ULL) {
+        g_last_draw = now;
+        draw_mtp_progress(pg);
+    }
+    return true;
+}
+
+static void cb_mtp_log(void* user, const char* text) {
+    (void)user;
+    ui_log("%s", text);
+}
+
+static const MtpCallbacks g_mtp_cbs = { NULL, cb_mtp_progress, cb_mtp_log };
 
 static void refresh_free(void) {
     char root[FS_MAX_PATH] = "/";
@@ -1136,6 +1214,205 @@ static void net_step(void) {
     log_connection(&r);
 }
 
+// ---------------------------------------------------------------------------------------------
+// USB MTP and raw reader (see usb.h and mtp.h)
+// ---------------------------------------------------------------------------------------------
+
+static void log_usb_served(const BisServeResult* r) {
+    char sz[24], spd[24], hms[16], hex[65], rs[64];
+    const u64 ms = r->elapsed_ns / 1000000ULL;
+
+    if (r->request[0] == '\0') {
+        ui_log("usb: host sent no request");
+        return;
+    }
+    nbe_fmt_size(sz, sizeof sz, r->sent);
+    if (r->refused) {
+        nbe_fmt_result(rs, sizeof rs, r->rc);
+        ui_log("usb: %s: refused at %s [%s]", r->request, r->stage, rs);
+        return;
+    }
+    if (r->cancelled) {
+        ui_log("usb: %s: stopped after %s", r->request, sz);
+        return;
+    }
+    if (R_FAILED(r->rc)) {
+        nbe_fmt_result(rs, sizeof rs, r->rc);
+        ui_log("usb: %s: not completed (at %s, after %s) [%s]", r->request, r->stage, sz, rs);
+        return;
+    }
+    if (r->sent > 0) {
+        nbe_fmt_size(spd, sizeof spd, ms ? (s64)((u64)r->sent * 1000 / ms) : 0);
+        nbe_fmt_hms(hms, sizeof hms, ms / 1000);
+        ui_log("usb: %s: sent %s in %s (%s/s)", r->request, sz, hms, spd);
+    } else {
+        ui_log("usb: answered %s", r->request);
+    }
+    if (strncmp(r->request, "HASH", 4) == 0) {
+        nbe_fmt_hex32(r->sha256, hex);
+        ui_log("  sha256 %s", hex);
+    }
+}
+
+static void usb_stop_active(void) {
+    const UsbMode cur = usb_mode();
+    if (cur == UsbMode_Mtp) {
+        mtp_exit();
+        usb_close();
+        g_usb_connected = false;
+        ui_log("usb MTP off");
+    } else if (cur == UsbMode_Raw) {
+        usb_close();
+        g_usb_connected = false;
+        ui_log("usb raw reader off");
+    }
+}
+
+static void action_toggle_usb_mtp(void) {
+    char rs[64];
+    if (usb_mode() == UsbMode_Mtp) {
+        usb_stop_active();
+        return;
+    }
+    usb_stop_active();
+    const Result rc = usb_open(UsbMode_Mtp);
+    if (R_FAILED(rc)) {
+        nbe_fmt_result(rs, sizeof rs, rc);
+        ui_log("usb MTP: failed to start [%s]", rs);
+        return;
+    }
+    if (!mtp_init(&g_table, &g_mtp_cbs)) {
+        usb_close();
+        ui_log("usb MTP: out of memory");
+        return;
+    }
+    g_usb_connected = false;
+    ui_log("usb MTP on (VID %04X PID %04X): connect to a PC to browse NAND",
+           NBE_USB_MTP_VID, NBE_USB_MTP_PID);
+}
+
+static void action_toggle_usb_raw(void) {
+    char rs[64];
+    if (usb_mode() == UsbMode_Raw) {
+        usb_stop_active();
+        return;
+    }
+    usb_stop_active();
+    const Result rc = usb_open(UsbMode_Raw);
+    if (R_FAILED(rc)) {
+        nbe_fmt_result(rs, sizeof rs, rc);
+        ui_log("usb raw reader: failed to start [%s]", rs);
+        return;
+    }
+    g_usb_connected = false;
+    ui_log("usb raw reader on (VID %04X PID %04X): pull from the PC with usb_pull.py",
+           NBE_USB_RAW_VID, NBE_USB_RAW_PID);
+}
+
+static bool usb_idle(void* user, u64 idle_ns) {
+    static const char* const lines[] = {
+        "Let this USB reader go?",
+        "It keeps what it got, and can ask for the rest.",
+    };
+    BisServeResult* r = user;
+
+    if (!appletMainLoop()) {
+        g_usb_let_go = "the system asked us to exit";
+        return false;
+    }
+    padUpdate(&g_pad);
+    if (padGetButtonsDown(&g_pad) & (HidNpadButton_B | HidNpadButton_Plus)) {
+        if (ask_stop(lines, "let go") != 0) {
+            g_usb_let_go = "you let it go";
+            return false;
+        }
+    }
+    if (idle_ns >= NET_STALL_NS) {
+        g_usb_let_go = "it went silent";
+        return false;
+    }
+    if (idle_ns / SECOND_NS != g_usb_shown_second) {
+        g_usb_shown_second = idle_ns / SECOND_NS;
+        draw_waiting(r, idle_ns);
+    }
+    return true;
+}
+
+static void log_usb_connection(const BisServeResult* r, const UsbConn* c) {
+    char sz[24], hms[16];
+    const char* why = g_usb_let_go;
+    g_usb_let_go = NULL;
+    if (c->disconnected) {
+        ui_log("usb: disconnected during %s", r->request[0] ? r->request : "session");
+        return;
+    }
+    if (c->interrupted) {
+        ui_log("usb: %s interrupted by host", r->request[0] ? r->request : "request");
+        return;
+    }
+    if (why == NULL) {
+        log_usb_served(r);
+        return;
+    }
+    nbe_fmt_hms(hms, sizeof hms, NET_STALL_NS / SECOND_NS);
+    if (strcmp(why, "it went silent") != 0) {
+        ui_log("usb: connection let go (%s)", why);
+    } else if (strcmp(r->stage, "send") == 0) {
+        nbe_fmt_size(sz, sizeof sz, r->sent);
+        ui_log("usb: %s: the host took nothing for %s: let go after %s", r->request, hms, sz);
+    } else if (r->request[0] == '\0') {
+        ui_log("usb: host sent nothing for %s: let go", hms);
+    } else {
+        ui_log("usb: host went silent for %s after %s: let go", hms, r->request);
+    }
+}
+
+static void usb_update_link_log(void) {
+    const bool cfg = usb_is_configured();
+    if (cfg && !g_usb_connected) {
+        g_usb_connected = true;
+        ui_log("usb: connected (%s)", usb_speed_name(usb_speed()));
+    } else if (!cfg && g_usb_connected) {
+        g_usb_connected = false;
+        ui_log("usb: disconnected");
+    }
+}
+
+static void usb_mtp_step(void) {
+    (void)mtp_step();
+    usb_update_link_log();
+}
+
+static void usb_raw_step(void) {
+    char rs[64];
+    Result restart_rc = 0;
+    if (usb_poll_detach_restart(&restart_rc)) {
+        g_usb_connected = false;
+        if (R_FAILED(restart_rc)) {
+            nbe_fmt_result(rs, sizeof rs, restart_rc);
+            ui_log("usb: restart failed [%s]", rs);
+        }
+        return;
+    }
+    usb_update_link_log();
+
+    UsbConn c;
+    if (!usb_accept(&c)) return;
+    BisServeResult r;
+    g_usb_shown_second = ~0ULL;
+    g_usb_let_go = NULL;
+    g_serving_usb = true;
+    g_usb_active = &c;
+    usb_conn_set_idle(&c, usb_idle, &r);
+    bis_serve(&c.link, &g_table, &g_cbs, &r);
+    g_serving_usb = false;
+    g_usb_active = NULL;
+    const bool aborted = (r.cancelled || R_FAILED(r.rc)) && !r.refused;
+    usb_conn_finish(&c, aborted);
+    if (c.disconnected) g_usb_connected = false;
+    log_usb_connection(&r, &c);
+}
+
 // The one directory this app writes to. Returns 0 when it is there (made now or earlier).
 static Result ensure_out_dir(void) {
     char dir[FS_MAX_PATH] = OUT_DIR;
@@ -1174,6 +1451,7 @@ static void action_rescan(void) {
     }
     if (g_table.truncated) ui_log("  list truncated at %d entries", BIS_MAX_PARTITIONS);
     if (g_sel >= menu_rows()) g_sel = menu_rows() - 1;
+    if (usb_mode() == UsbMode_Mtp) mtp_rebuild(&g_table);
 }
 
 int main(int argc, char** argv) {
@@ -1256,15 +1534,21 @@ int main(int argc, char** argv) {
         if (down & HidNpadButton_Y) action_rescan();
         if (down & HidNpadButton_ZL) action_dump_partial();
         if (down & HidNpadButton_ZR) action_toggle_network();
+        if (down & HidNpadButton_R) action_toggle_usb_mtp();
+        if (down & HidNpadButton_L) action_toggle_usb_raw();
         if (down & (HidNpadButton_Plus | HidNpadButton_Minus)) break;
 
         if (g_listen >= 0) net_step();
+        if (usb_mode() == UsbMode_Mtp) usb_mtp_step();
+        else if (usb_mode() == UsbMode_Raw) usb_raw_step();
 
         draw_menu();
         svcSleepThread(16 * 1000 * 1000LL);
     }
 
     if (g_listen >= 0) net_close(g_listen);
+    if (usb_mode() == UsbMode_Mtp) mtp_exit();
+    if (usb_mode() != UsbMode_Off) usb_close();
     if (g_logf) fclose(g_logf);
     consoleExit(NULL);
     return 0;
