@@ -73,7 +73,7 @@ build_and_run_ui() { # $1 = main.c: 0 when every scenario passes, else its statu
     $CC $MUT_UI_CFLAGS -Dmain=nbe_app_main -c "$1" -o build-host/mut/main_ui.o 2> build-host/mut/cc.log || return 99
     # shellcheck disable=SC2086
     $CC $MUT_UI_CFLAGS source/bis.c source/bisfs.c source/nbe_fmt.c test/shim/shim.c test/ui_shim.c \
-        test/net_stub.c test/test_ui.c build-host/mut/main_ui.o -o build-host/mut/test_ui \
+        test/net_stub.c test/usb_stub.c test/test_ui.c build-host/mut/main_ui.o -o build-host/mut/test_ui \
         2> build-host/mut/cc.log || return 99
     for s in $(build-host/mut/test_ui --list); do
         rm -rf build-host/mut/sdcard build-host/mut/images # a fresh card per scenario, as in ui_test.sh

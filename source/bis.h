@@ -38,6 +38,7 @@
 #define NBE_RC_NET           MAKERESULT(NBE_MODULE, 10) // the connection failed
 #define NBE_RC_NET_REQUEST   MAKERESULT(NBE_MODULE, 11) // a request that does not parse
 #define NBE_RC_NET_RANGE     MAKERESULT(NBE_MODULE, 12) // a range outside the partition
+#define NBE_RC_USB           MAKERESULT(NBE_MODULE, 13) // USB transfer failed
 
 // How a partition is dumped. The one that FS only offers as a filesystem (OpenBisFileSystem) is
 // copied file by file; everything else is dumped as raw bytes through OpenBisStorage.

@@ -927,6 +927,110 @@ static void s_long_name(void) {
     CHECK(ui_script_left() == 0, "%d script steps were not consumed", ui_script_left());
 }
 
+// R turns USB MTP on, tracks connection speed in header, and turns it off.
+static void s_usb_mtp_toggle(void) {
+    world(1);
+    ui_usb_reset();
+    ui_usb_set_link(true, 3); // UsbLinkSpeed_Super
+
+    ui_idle(1);
+    ui_press(HidNpadButton_R);
+    ui_idle(1);
+    ui_press(HidNpadButton_R);
+    ui_press(HidNpadButton_Plus);
+    nbe_app_main(0, NULL);
+
+    CHECK(seen("usb: MTP3"), "header did not show MTP3 when connected over USB 3");
+    CHECK(seen("\nusb MTP on (VID 057E PID 201D): connect to a PC to browse NAND"),
+          "missing MTP on log line");
+    CHECK(seen("\nusb: connected (USB 3.0 SuperSpeed)"), "missing connected log line");
+    CHECK(seen("\nusb MTP off"), "missing MTP off log line");
+    CHECK(ui_usb_mtp_steps() >= 1, "mtp_step was never called");
+    CHECK(ui_script_left() == 0, "%d script steps were not consumed", ui_script_left());
+}
+
+// L turns USB raw reader on, serves a request, and turns it off.
+static void s_usb_raw_toggle_and_serve(void) {
+    world(1);
+    storage(30, "a30.bin", C, 1);
+    ui_usb_reset();
+    ui_usb_set_link(true, 2); // UsbLinkSpeed_High
+    ui_usb_request("READ 30 0 65536");
+
+    ui_idle(1);
+    ui_press(HidNpadButton_L);
+    ui_idle(1);
+    ui_press(HidNpadButton_L);
+    ui_press(HidNpadButton_Plus);
+    nbe_app_main(0, NULL);
+
+    CHECK(seen("usb: USB2"), "header did not show USB2 when connected over USB 2");
+    CHECK(seen("\nusb raw reader on (VID 057E PID 3000): pull from the PC with usb_pull.py"),
+          "missing USB raw on log line");
+    CHECK(seen("sending over USB: User (id 30)"), "missing USB sending screen");
+    CHECK(seen("\nusb: READ 30 0 65536: sent 64 KiB in 00:00:00 ("), "missing USB sent log line");
+    CHECK(seen("\nusb raw reader off"), "missing USB raw off log line");
+    CHECK(ui_script_left() == 0, "%d script steps were not consumed", ui_script_left());
+}
+
+// Switching directly between R (MTP) and L (raw) stops the previous mode cleanly.
+static void s_usb_switch_modes(void) {
+    world(1);
+    ui_usb_reset();
+
+    ui_idle(1);
+    ui_press(HidNpadButton_R);
+    ui_idle(1);
+    ui_press(HidNpadButton_L);
+    ui_idle(1);
+    ui_press(HidNpadButton_R);
+    ui_press(HidNpadButton_Plus);
+    nbe_app_main(0, NULL);
+
+    CHECK(seen("\nusb MTP on (VID 057E PID 201D)"), "MTP did not turn on");
+    CHECK(seen("\nusb MTP off"), "MTP did not turn off when switching to raw");
+    CHECK(seen("\nusb raw reader on (VID 057E PID 3000)"), "raw did not turn on");
+    CHECK(seen("\nusb raw reader off"), "raw did not turn off when switching back to MTP");
+    CHECK(ui_script_left() == 0, "%d script steps were not consumed", ui_script_left());
+}
+
+// Disconnect during a USB raw transfer is logged cleanly.
+static void s_usb_raw_disconnect(void) {
+    world(1);
+    storage(30, "a30.bin", C, 1);
+    ui_usb_reset();
+    ui_usb_set_link(true, 3);
+    ui_usb_request("READ 30 0 65536");
+    ui_usb_disconnect_on_send(true);
+
+    ui_idle(1);
+    ui_press(HidNpadButton_L);
+    ui_idle(1);
+    ui_press(HidNpadButton_Plus);
+    nbe_app_main(0, NULL);
+
+    CHECK(seen("\nusb: disconnected during READ 30 0 65536"), "missing disconnect log line");
+    CHECK(ui_script_left() == 0, "%d script steps were not consumed", ui_script_left());
+}
+
+// A failing usb_open logs the failure result code and keeps the app running.
+static void s_usb_open_failed(void) {
+    world(1);
+    ui_usb_reset();
+    ui_usb_set_open_rc(MAKERESULT(436, 13));
+
+    ui_idle(1);
+    ui_press(HidNpadButton_R);
+    ui_idle(1);
+    ui_press(HidNpadButton_L);
+    ui_press(HidNpadButton_Plus);
+    nbe_app_main(0, NULL);
+
+    CHECK(seen("\nusb MTP: failed to start [0x"), "missing MTP start failure log");
+    CHECK(seen("\nusb raw reader: failed to start [0x"), "missing raw start failure log");
+    CHECK(ui_script_left() == 0, "%d script steps were not consumed", ui_script_left());
+}
+
 // ---- runner ----------------------------------------------------------------------------------
 
 static const struct { const char* name; void (*fn)(void); } g_scenarios[] = {
@@ -952,6 +1056,11 @@ static const struct { const char* name; void (*fn)(void); } g_scenarios[] = {
     { "net-blocking", s_net_blocking },
     { "sleep-refused", s_sleep_refused },
     { "long-name", s_long_name },
+    { "usb-mtp-toggle", s_usb_mtp_toggle },
+    { "usb-raw-toggle-and-serve", s_usb_raw_toggle_and_serve },
+    { "usb-switch-modes", s_usb_switch_modes },
+    { "usb-raw-disconnect", s_usb_raw_disconnect },
+    { "usb-open-failed", s_usb_open_failed },
 };
 
 int main(int argc, char** argv) {

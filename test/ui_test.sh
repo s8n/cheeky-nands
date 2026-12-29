@@ -25,7 +25,7 @@ $CC $UI_CFLAGS -Dmain=nbe_app_main -c source/main.c -o build-host/main_ui.o
 # shellcheck disable=SC2086
 # test/net_stub.c stands in for source/net.c: no sockets, the requests come from the script.
 $CC $UI_CFLAGS source/bis.c source/bisfs.c source/nbe_fmt.c test/shim/shim.c test/ui_shim.c test/net_stub.c \
-    test/test_ui.c build-host/main_ui.o -o build-host/test_ui
+    test/usb_stub.c test/test_ui.c build-host/main_ui.o -o build-host/test_ui
 
 if [ "$#" -eq 0 ]; then
     # shellcheck disable=SC2046

@@ -36,6 +36,7 @@ const char* nbe_result_hint(Result rc) {
         case 10: return "connection failed";
         case 11: return "request does not parse";
         case 12: return "range outside the partition";
+        case 13: return "USB transfer failed";
         }
         return NULL;
     }
