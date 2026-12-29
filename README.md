@@ -15,7 +15,7 @@ menu.
 
 On the Switch 2, 0 (BootPartition1Root, LUN0), 10 (BootPartition2Root, LUN1) and UserDataRoot (20) could be used to reconstruct the UFS contents after a brick. UserDataRoot contains the encrypted contents, the rest are all decrypted.
 
-Beware: UserDataRoot is 256GB, and over wifi it'll take 2-6 hours to dump it, and ~2 more to validate it. Over a gigabit ethernet connection with the dock (make sure you're set up with 90dns or whatever on the wired network settings too btw), it'll be closer to an hour instead. If it'll take too long, consider leaving it overnight. Plug it to power or something. Make sure you have enough free space beforehand. If dumping to a microsd express, it should be about as fast as the gigabit dump at around an hour.
+Beware: UserDataRoot is 256GB, and over wifi it'll take 2-6 hours to dump it, and ~2 more to validate it. Over a gigabit ethernet connection with the dock (make sure you're set up with 90dns or whatever on the wired network settings too btw), it'll be closer to an hour instead. If it'll take too long, consider leaving it overnight. Plug it to power or something. Make sure you have enough free space beforehand. If dumping to a microsd express, it should be about as fast as the gigabit dump at around an hour. Over a USB 3 connection in MTP mode, dumping UserDataRoot takes about 30 minutes (depending on your configuration—cable, USB port, etc.—it may be slower).
 
 [See this Switchbrew article for background](https://switchbrew.org/wiki/Switch_2:_Flash_Filesystem).
 
@@ -65,7 +65,7 @@ all — there is no raw fallback.
 
 ### Pulling over USB (MTP, plug-and-play)
 
-Press `R` to expose NAND read-only over USB as an MTP device (`057E:201D`). Connect a USB data cable to your computer (USB 3 is much faster):
+Press `R` to expose NAND read-only over USB as an MTP device (`057E:201D`). Connect a USB data cable to your computer (over a USB 3 connection, dumping `UserDataRoot` takes about 30 minutes, though it may be slower depending on your cable, port, or configuration):
 
 - **Windows**: appears in File Explorer (no extra drivers needed).
 - **Linux**: appears in your file manager (or via `libmtp` / `gvfs-mtp`).
